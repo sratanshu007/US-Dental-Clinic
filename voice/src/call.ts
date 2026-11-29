@@ -105,12 +105,26 @@ export class CallSession {
         this.cancelPendingCommit();
         const t = text.trim();
         if (this.isAiTalking() && !this.userBuf && BACKCHANNEL.test(t)) return; // "okay" while AI talks: just listening
-        if (this.isAiTalking() && (!this.isGreetingPlaying || words(t) >= 3)) this.interrupt();
-        this.userBuf = `${this.userBuf} ${t}`.trim();
+        if (this.isGreetingPlaying) {
+          // While opening greeting is playing, ignore minor line noise/echo.
+          // Only if caller clearly interrupts with 3+ words do we cut greeting and listen.
+          if (words(t) >= 3) {
+            this.isGreetingPlaying = false;
+            this.interrupt();
+            this.userBuf = `${this.userBuf} ${t}`.trim();
+          } else {
+            return;
+          }
+        } else {
+          if (this.isAiTalking() && words(t) >= 2 && !BACKCHANNEL.test(t)) this.interrupt();
+          this.userBuf = `${this.userBuf} ${t}`.trim();
+        }
       }
-      if (speechFinal) this.scheduleCommit();
+      if (speechFinal && !this.isGreetingPlaying) this.scheduleCommit();
     });
-    this.stt.on("utteranceEnd", () => this.commitUserTurn());
+    this.stt.on("utteranceEnd", () => {
+      if (!this.isGreetingPlaying) this.commitUserTurn();
+    });
     this.stt.on("error", (e) => {
       if (!this.finished) log.warn("stt error", { err: e.message, callId: this.session.callId });
     });
@@ -128,9 +142,11 @@ export class CallSession {
       this.playAudio(await cachedAudio(opening));
       this.waitPlayed().finally(() => {
         this.isGreetingPlaying = false;
+        this.userBuf = ""; // Clear any background noise or acoustic echo that occurred during greeting
       });
     } catch (e) {
       this.isGreetingPlaying = false;
+      this.userBuf = "";
       log.warn("greeting audio failed", { err: (e as Error).message });
     }
   }
@@ -218,8 +234,9 @@ export class CallSession {
   private commitUserTurn() {
     this.cancelPendingCommit();
     const text = this.userBuf.trim();
-    if (!text || this.finished || this.transferring || this.endRequested) return;
+    if (!text || this.finished || this.transferring || this.endRequested || this.isGreetingPlaying) return;
     this.userBuf = "";
+    if (/^[.,?!;:\s]+$/.test(text)) return;
     log.info("caller turn", { text, callId: this.session?.callId });
     if (this.responding) this.interrupt();
     this.messages.push({ role: "user", content: text });
