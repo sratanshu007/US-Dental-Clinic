@@ -165,26 +165,45 @@ async function syncSchemaObjects(client: PoolClient) {
     ALTER TABLE patients ADD COLUMN IF NOT EXISTS insurance_enc text;
     ALTER TABLE patients ADD COLUMN IF NOT EXISTS pms_pat_num integer;
 
-    -- Foreign keys with presence checks
-    DO $$ BEGIN
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'clinic_numbers_clinic_id_clinics_id_fk') THEN
-        ALTER TABLE clinic_numbers ADD CONSTRAINT clinic_numbers_clinic_id_clinics_id_fk FOREIGN KEY (clinic_id) REFERENCES clinics(id) ON DELETE NO ACTION ON UPDATE NO ACTION;
-      END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'pms_busy_blocks_clinic_id_clinics_id_fk') THEN
-        ALTER TABLE pms_busy_blocks ADD CONSTRAINT pms_busy_blocks_clinic_id_clinics_id_fk FOREIGN KEY (clinic_id) REFERENCES clinics(id) ON DELETE NO ACTION ON UPDATE NO ACTION;
-      END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'usage_periods_clinic_id_clinics_id_fk') THEN
-        ALTER TABLE usage_periods ADD CONSTRAINT usage_periods_clinic_id_clinics_id_fk FOREIGN KEY (clinic_id) REFERENCES clinics(id) ON DELETE NO ACTION ON UPDATE NO ACTION;
-      END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'patient_links_clinic_id_clinics_id_fk') THEN
-        ALTER TABLE patient_links ADD CONSTRAINT patient_links_clinic_id_clinics_id_fk FOREIGN KEY (clinic_id) REFERENCES clinics(id) ON DELETE NO ACTION ON UPDATE NO ACTION;
-      END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'patient_links_patient_id_patients_id_fk') THEN
-        ALTER TABLE patient_links ADD CONSTRAINT patient_links_patient_id_patients_id_fk FOREIGN KEY (patient_id) REFERENCES patients(id) ON DELETE NO ACTION ON UPDATE NO ACTION;
-      END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'patient_links_appointment_id_appointments_id_fk') THEN
-        ALTER TABLE patient_links ADD CONSTRAINT patient_links_appointment_id_appointments_id_fk FOREIGN KEY (appointment_id) REFERENCES appointments(id) ON DELETE NO ACTION ON UPDATE NO ACTION;
-      END IF;
+    -- Foreign keys checked by table + constrained column + referenced table/column (not just constraint name)
+    DO $$
+    DECLARE
+      fk_rec RECORD;
+      fk_exists BOOLEAN;
+    BEGIN
+      FOR fk_rec IN
+        SELECT * FROM (VALUES
+          ('clinic_numbers', 'clinic_id', 'clinics', 'id', 'clinic_numbers_clinic_id_clinics_id_fk'),
+          ('pms_busy_blocks', 'clinic_id', 'clinics', 'id', 'pms_busy_blocks_clinic_id_clinics_id_fk'),
+          ('usage_periods', 'clinic_id', 'clinics', 'id', 'usage_periods_clinic_id_clinics_id_fk'),
+          ('patient_links', 'clinic_id', 'clinics', 'id', 'patient_links_clinic_id_clinics_id_fk'),
+          ('patient_links', 'patient_id', 'patients', 'id', 'patient_links_patient_id_patients_id_fk'),
+          ('patient_links', 'appointment_id', 'appointments', 'id', 'patient_links_appointment_id_appointments_id_fk')
+        ) AS t(tbl_name, col_name, ref_tbl, ref_col, con_name)
+      LOOP
+        SELECT EXISTS (
+          SELECT 1
+          FROM pg_constraint c
+          JOIN pg_class tbl ON tbl.oid = c.conrelid
+          JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+          JOIN pg_class ref ON ref.oid = c.confrelid
+          JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = ANY(c.conkey)
+          JOIN pg_attribute ra ON ra.attrelid = ref.oid AND ra.attnum = ANY(c.confkey)
+          WHERE c.contype = 'f'
+            AND ns.nspname = 'public'
+            AND tbl.relname = fk_rec.tbl_name
+            AND a.attname = fk_rec.col_name
+            AND ref.relname = fk_rec.ref_tbl
+            AND ra.attname = fk_rec.ref_col
+        ) INTO fk_exists;
+
+        IF NOT fk_exists THEN
+          EXECUTE format(
+            'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES %I(%I) ON DELETE NO ACTION ON UPDATE NO ACTION',
+            fk_rec.tbl_name, fk_rec.con_name, fk_rec.col_name, fk_rec.ref_tbl, fk_rec.ref_col
+          );
+        END IF;
+      END LOOP;
     END $$;
 
     -- Indexes (including the 3 missing composite indexes from migration 0002)
@@ -202,7 +221,7 @@ async function syncSchemaObjects(client: PoolClient) {
 async function verifySchemaComplete(client: PoolClient): Promise<{ ok: boolean; reasons: string[] }> {
   const reasons: string[] = [];
 
-  // 1. Check ENUM values
+  // 1. Check ALL ENUM types & values from migrations 0000–0004
   const enumChecks = await client.query(`
     SELECT pg_type.typname, pg_enum.enumlabel
     FROM pg_enum
@@ -215,73 +234,100 @@ async function verifySchemaComplete(client: PoolClient): Promise<{ ok: boolean; 
     enumsByTyp.get(row.typname)!.add(row.enumlabel);
   }
 
-  if (!enumsByTyp.get("billing_status")?.has("MANUAL")) {
-    reasons.push("billing_status enum is missing 'MANUAL'");
-  }
-  if (!enumsByTyp.has("plan") || !enumsByTyp.get("plan")?.has("GROWTH")) {
-    reasons.push("plan enum is missing or incomplete");
-  }
-  if (!enumsByTyp.has("pms_type")) {
-    reasons.push("pms_type enum is missing");
+  const requiredEnums: Record<string, string[]> = {
+    billing_status: ["TRIAL", "MANUAL", "ACTIVE", "PAST_DUE", "CANCELED"],
+    plan: ["STARTER", "GROWTH", "PRO"],
+    pms_type: ["NONE", "OPEN_DENTAL"],
+    patient_link_purpose: ["BOOKED", "REMINDER", "CONFIRMED"],
+    sms_style: ["FULL", "LINK"],
+  };
+  for (const [typ, labels] of Object.entries(requiredEnums)) {
+    const existing = enumsByTyp.get(typ);
+    if (!existing) {
+      reasons.push(`Enum ${typ} is missing`);
+      continue;
+    }
+    for (const lbl of labels) {
+      if (!existing.has(lbl)) reasons.push(`Enum ${typ} is missing '${lbl}'`);
+    }
   }
 
-  // 2. Check Tables
-  const tableCheck = await client.query(`
-    SELECT table_name FROM information_schema.tables
-    WHERE table_schema = 'public' AND table_name IN (
-      'clinic_numbers', 'pms_busy_blocks', 'usage_periods', 'patient_links'
-    );
-  `);
+  // 2. Check ALL Tables from migrations 0000–0004
+  const requiredTables = [
+    "appointments", "audit_logs", "calls", "clinics", "crm_activities", "crm_tasks",
+    "feedback", "leads", "notifications", "outbound_tasks", "patients", "providers",
+    "push_tokens", "services", "sessions", "sms_messages", "users",
+    "clinic_numbers", "pms_busy_blocks", "usage_periods", "patient_links",
+  ];
+  const tableCheck = await client.query(
+    `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1)`,
+    [requiredTables]
+  );
   const existingTables = new Set(tableCheck.rows.map((r: any) => r.table_name));
-  for (const t of ["clinic_numbers", "pms_busy_blocks", "usage_periods", "patient_links"]) {
+  for (const t of requiredTables) {
     if (!existingTables.has(t)) reasons.push(`Table ${t} is missing`);
   }
 
-  // 3. Check Columns
-  const colCheck = await client.query(`
-    SELECT table_name, column_name FROM information_schema.columns
-    WHERE table_schema = 'public' AND (
-      (table_name = 'users' AND column_name IN ('token_version', 'failed_logins', 'locked_until', 'password_changed_at')) OR
-      (table_name = 'clinics' AND column_name IN ('plan', 'billing_status', 'sms_only_booked', 'pms_type', 'pms_provider_map')) OR
-      (table_name = 'appointments' AND column_name IN ('pms_apt_num', 'pms_synced_at')) OR
-      (table_name = 'calls' AND column_name IN ('verified_patient_id', 'verified_at')) OR
-      (table_name = 'patients' AND column_name IN ('call_opt_out', 'dob_hash', 'pms_pat_num'))
-    );
-  `);
+  // 3. Check ALL Columns added across migrations 0001–0004
+  const requiredColsByTable: Record<string, string[]> = {
+    users: ["token_version", "failed_logins", "locked_until", "password_changed_at"],
+    clinics: [
+      "sms_style", "sms_only_booked", "plan", "minutes_included", "overage_cents_per_min",
+      "billing_status", "billing_email", "stripe_customer_id", "stripe_subscription_id",
+      "usage_alert_period", "pms_type", "pms_customer_key_enc", "pms_clinic_num",
+      "pms_operatory_num", "pms_provider_map", "pms_last_sync_at", "pms_sync_error",
+    ],
+    appointments: ["pms_apt_num", "pms_synced_at", "pms_error"],
+    calls: ["verified_patient_id", "verified_at", "verify_attempts"],
+    patients: ["call_consent_at", "call_consent_source", "call_opt_out", "dob_hash", "dob_enc", "insurance_enc", "pms_pat_num"],
+  };
+  const colCheck = await client.query(
+    `SELECT table_name, column_name FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = ANY($1)`,
+    [Object.keys(requiredColsByTable)]
+  );
   const colSet = new Set(colCheck.rows.map((r: any) => `${r.table_name}.${r.column_name}`));
-  const requiredCols = [
-    "users.token_version", "users.failed_logins", "users.locked_until", "users.password_changed_at",
-    "clinics.plan", "clinics.billing_status", "clinics.sms_only_booked", "clinics.pms_type", "clinics.pms_provider_map",
-    "appointments.pms_apt_num", "calls.verified_patient_id", "patients.call_opt_out", "patients.dob_hash"
-  ];
-  for (const col of requiredCols) {
-    if (!colSet.has(col)) reasons.push(`Column ${col} is missing`);
+  for (const [tbl, cols] of Object.entries(requiredColsByTable)) {
+    for (const col of cols) {
+      if (!colSet.has(`${tbl}.${col}`)) reasons.push(`Column ${tbl}.${col} is missing`);
+    }
   }
 
-  // 4. Check Indexes (including the 3 missing indexes)
-  const indexCheck = await client.query(`
-    SELECT indexname FROM pg_indexes
-    WHERE schemaname = 'public' AND indexname IN (
-      'pms_busy_clinic_apt', 'pms_busy_clinic_start', 'usage_clinic_period'
-    );
-  `);
+  // 4. Check ALL Indexes from migrations 0001–0002
+  const requiredIndexes = ["pms_busy_clinic_apt", "pms_busy_clinic_start", "usage_clinic_period", "patient_links_patient"];
+  const indexCheck = await client.query(
+    `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1)`,
+    [requiredIndexes]
+  );
   const indexSet = new Set(indexCheck.rows.map((r: any) => r.indexname));
-  for (const idx of ["pms_busy_clinic_apt", "pms_busy_clinic_start", "usage_clinic_period"]) {
+  for (const idx of requiredIndexes) {
     if (!indexSet.has(idx)) reasons.push(`Index ${idx} is missing`);
   }
 
-  // 5. Check Foreign Keys
+  // 5. Check ALL Foreign Keys by table + column + referenced table/column (supports custom prod FK names)
   const fkCheck = await client.query(`
-    SELECT conname FROM pg_constraint
-    WHERE conname IN (
-      'clinic_numbers_clinic_id_clinics_id_fk',
-      'pms_busy_blocks_clinic_id_clinics_id_fk',
-      'usage_periods_clinic_id_clinics_id_fk'
-    );
+    SELECT tbl.relname AS tbl_name, a.attname AS col_name, ref.relname AS ref_tbl, ra.attname AS ref_col
+    FROM pg_constraint c
+    JOIN pg_class tbl ON tbl.oid = c.conrelid
+    JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
+    JOIN pg_class ref ON ref.oid = c.confrelid
+    JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = ANY(c.conkey)
+    JOIN pg_attribute ra ON ra.attrelid = ref.oid AND ra.attnum = ANY(c.confkey)
+    WHERE c.contype = 'f' AND ns.nspname = 'public';
   `);
-  const fkSet = new Set(fkCheck.rows.map((r: any) => r.conname));
-  for (const fk of ["clinic_numbers_clinic_id_clinics_id_fk", "pms_busy_blocks_clinic_id_clinics_id_fk", "usage_periods_clinic_id_clinics_id_fk"]) {
-    if (!fkSet.has(fk)) reasons.push(`Foreign key constraint ${fk} is missing`);
+  const fkSigSet = new Set(
+    fkCheck.rows.map((r: any) => `${r.tbl_name}.${r.col_name}->${r.ref_tbl}.${r.ref_col}`)
+  );
+  const requiredFks = [
+    "clinic_numbers.clinic_id->clinics.id",
+    "pms_busy_blocks.clinic_id->clinics.id",
+    "usage_periods.clinic_id->clinics.id",
+    "patient_links.clinic_id->clinics.id",
+    "patient_links.patient_id->patients.id",
+    "patient_links.appointment_id->appointments.id",
+  ];
+  for (const sig of requiredFks) {
+    if (!fkSigSet.has(sig)) reasons.push(`Foreign key ${sig} is missing`);
   }
 
   return { ok: reasons.length === 0, reasons };
@@ -307,26 +353,43 @@ async function reconcileDrizzleMigrations(client: PoolClient, drizzleDir: string
     return;
   }
 
+  const existingRows = await client.query<{ id: number; hash: string; created_at: string | number }>(
+    `SELECT id, hash, created_at FROM "drizzle"."__drizzle_migrations"`
+  );
+
   const journal = JSON.parse(fs.readFileSync(journalPath, "utf8"));
   for (const entry of journal.entries) {
     const filePath = path.join(drizzleDir, `${entry.tag}.sql`);
-    if (!fs.existsSync(filePath)) continue;
+    if (!fs.existsSync(filePath)) {
+      throw new Error(`Missing migration SQL file for journal entry: ${entry.tag}`);
+    }
     const content = fs.readFileSync(filePath, "utf8");
     const hash = crypto.createHash("sha256").update(content).digest("hex");
-    const when = entry.when;
+    const when = Number(entry.when);
 
-    const existing = await client.query(
-      `SELECT id, hash FROM "drizzle"."__drizzle_migrations" WHERE created_at = $1`,
-      [when]
-    );
+    const byHash = existingRows.rows.find((r) => r.hash === hash);
+    if (byHash) {
+      if (Number(byHash.created_at) !== when) {
+        console.log(
+          `[db:migrate] Migration ${entry.tag} already recorded by matching SHA-256 hash (created_at=${byHash.created_at}, journal=${when}); skipping duplicate insert.`
+        );
+      }
+      continue;
+    }
 
-    if ((existing.rowCount ?? 0) === 0) {
-      console.log(`[db:migrate] Reconciling verified migration record: ${entry.tag} (${when})...`);
-      await client.query(
-        `INSERT INTO "drizzle"."__drizzle_migrations" (hash, created_at) VALUES ($1, $2)`,
-        [hash, when]
+    const byWhen = existingRows.rows.find((r) => Number(r.created_at) === when);
+    if (byWhen) {
+      throw new Error(
+        `Migration conflict for ${entry.tag} (${when}): existing record hash=${byWhen.hash} differs from expected hash=${hash}`
       );
     }
+
+    console.log(`[db:migrate] Reconciling verified migration record: ${entry.tag} (${when})...`);
+    await client.query(
+      `INSERT INTO "drizzle"."__drizzle_migrations" (hash, created_at) VALUES ($1, $2)`,
+      [hash, when]
+    );
+    existingRows.rows.push({ id: -1, hash, created_at: when });
   }
 }
 
@@ -374,14 +437,10 @@ export async function runAutoMigrations(): Promise<void> {
       await reconcileDrizzleMigrations(client, drizzleDir);
     }
 
-    // Step 5: Test Drizzle native migrator to confirm zero pending/failing migrations
+    // Step 5: Run Drizzle native migrator and propagate any failure (never swallow errors)
     if (drizzleDir) {
-      try {
-        await migrate(db, { migrationsFolder: drizzleDir });
-        console.log("[db:migrate] Drizzle migrator confirmed: all migrations fully reconciled and applied.");
-      } catch (drizzleErr: any) {
-        console.warn("[db:migrate] Drizzle migrator notice:", drizzleErr.message);
-      }
+      await migrate(db, { migrationsFolder: drizzleDir });
+      console.log("[db:migrate] Drizzle migrator confirmed: all migrations fully reconciled and applied.");
     }
 
     console.log("[db:migrate] Database is 100% synchronized and ready.");
@@ -487,6 +546,9 @@ async function autoSeedIfEmpty() {
   }
 }
 
-runAutoMigrations().catch((e) => {
-  console.error("[db:startup] Unhandled error during auto-migration:", e.message);
-});
+const isStandaloneSync = process.argv.some((a) => a.endsWith("sync.ts") || a.endsWith("sync.js"));
+if (!isStandaloneSync && process.env.SKIP_AUTO_MIGRATIONS_ON_LOAD !== "true") {
+  runAutoMigrations().catch((e) => {
+    console.error("[db:startup] Unhandled error during auto-migration:", e.message);
+  });
+}

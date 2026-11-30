@@ -1,6 +1,6 @@
-import { pool, runAutoMigrations } from "./index";
-
 async function main() {
+  process.env.SKIP_AUTO_MIGRATIONS_ON_LOAD = "true";
+  const { pool, runAutoMigrations } = await import("./index");
   try {
     console.log("[db:sync] Running standalone database schema synchronization & verification...");
     await runAutoMigrations();
