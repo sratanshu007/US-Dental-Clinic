@@ -79,9 +79,12 @@ async function rest(method: string, path: string, body?: unknown): Promise<any> 
     method,
     headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(10_000),
   });
-  if (!r.ok && r.status !== 404) throw new Error(`Plivo ${method} ${path.split("/")[1]} failed (${r.status})`);
+  if (!r.ok && r.status !== 404 && r.status !== 204) {
+    const errText = await r.text().catch(() => "");
+    throw new Error(`Plivo ${method} ${path.split("/")[1]} failed (${r.status}): ${errText}`);
+  }
   const t = await r.text();
   return t ? JSON.parse(t) : {};
 }
@@ -96,4 +99,32 @@ export const makeCall = (to: string, from: string, answerUrl: string, hangupUrl:
 export const transferCall = (callUuid: string, xmlUrl: string) =>
   rest("POST", `/Call/${encodeURIComponent(callUuid)}/`, { legs: "aleg", aleg_url: xmlUrl, aleg_method: "GET" });
 
-export const hangupCall = (callUuid: string) => rest("DELETE", `/Call/${encodeURIComponent(callUuid)}/`);
+export const hangupCall = (callUuid: string) => {
+  if (!callUuid || callUuid.startsWith("demo_") || !config.plivo.authId || !config.plivo.authToken) {
+    return Promise.resolve({});
+  }
+  return rest("DELETE", `/Call/${encodeURIComponent(callUuid)}/`).catch(() => ({}));
+};
+
+export function canSendSms(): boolean {
+  return !!(config.plivo.authId && config.plivo.authToken);
+}
+
+/** Normalize phone to E.164 format (+1XXXXXXXXXX or +[country][digits]) */
+export function normalizePhone(input: string | null | undefined): string | null {
+  if (!input) return null;
+  const trimmed = input.trim();
+  const digits = trimmed.replace(/\D/g, "");
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith("1")) return `+${digits}`;
+  if (trimmed.startsWith("+") && digits.length >= 10 && digits.length <= 15) return `+${digits}`;
+  if (digits.length >= 10 && digits.length <= 15) return `+${digits}`;
+  return null;
+}
+
+export const sendSms = (from: string, to: string, text: string) => {
+  if (!config.plivo.authId || !config.plivo.authToken) {
+    throw new Error("Missing Plivo credentials");
+  }
+  return rest("POST", "/Message/", { src: from, dst: to, text });
+};

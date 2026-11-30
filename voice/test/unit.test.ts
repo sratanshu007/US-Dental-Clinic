@@ -40,3 +40,12 @@ test("hours text", async () => {
   assert.match(t, /Monday: 8 AM to 12:30 PM, 1:30 PM to 5 PM/);
   assert.match(t, /Sunday: closed/);
 });
+
+test("normalizePhone handles standard US and international numbers", async () => {
+  const { normalizePhone } = await import("../src/plivo");
+  assert.equal(normalizePhone("2105551234"), "+12105551234");
+  assert.equal(normalizePhone("12105551234"), "+12105551234");
+  assert.equal(normalizePhone("+1-210-555-1234"), "+12105551234");
+  assert.equal(normalizePhone("(210) 555-1234"), "+12105551234");
+  assert.equal(normalizePhone("invalid"), null);
+});

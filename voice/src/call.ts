@@ -43,6 +43,27 @@ const BACKCHANNEL = /^(ok(ay)?|k|yeah|yep|yes|uh[- ]?huh|mm[- ]?hmm|mhm|hmm|righ
 // Sounds like they're not done yet
 const INCOMPLETE = /(\b(and|but|so|or|because|um+|uh+|er+|like|my name is|it's|it is|i'm|i am|i want|i'd like|i need|the|a|to|for|at|on|with|is)|,)\s*$/i;
 
+function formatHumanWhen(raw: string): string {
+  if (!raw) return "your scheduled time";
+  if (!raw.includes("T") && !/^\d{4}-\d{2}-\d{2}/.test(raw)) return raw;
+  try {
+    const d = new Date(raw);
+    if (!isNaN(d.getTime())) {
+      const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+      const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+      const dayName = days[d.getDay()];
+      const monthName = months[d.getMonth()];
+      const dateNum = d.getDate();
+      let hours = d.getHours();
+      const minutes = String(d.getMinutes()).padStart(2, "0");
+      const ampm = hours >= 12 ? "PM" : "AM";
+      hours = hours % 12 || 12;
+      return `${dayName}, ${monthName} ${dateNum} at ${hours}:${minutes} ${ampm}`;
+    }
+  } catch {}
+  return raw;
+}
+
 export class CallSession {
   private session!: Session;
   private messages: Message[] = [];
@@ -69,6 +90,7 @@ export class CallSession {
   private thinkTimer: NodeJS.Timeout | null = null;
   private thinkTurn = 0;
   private isGreetingPlaying = false;
+  private bookingCompleted = false;
 
   constructor(private ws: WebSocket, private streamId: string, private callUuid: string, private info: CallInfo) {}
 
@@ -162,9 +184,9 @@ export class CallSession {
     if (m.event === "media" && m.media?.payload) {
       if (m.media.track && m.media.track !== "inbound") return;
       this.stt.send(Buffer.from(m.media.payload, "base64"));
-    } else if (m.event === "playedStream") {
+    } else if (m.event === "playedStream" || m.event === "checkpoint") {
       const cp = this.pendingCheckpoint;
-      if (cp && m.name === cp.name) cp.resolve();
+      if (cp && (!m.name || m.name === cp.name)) cp.resolve();
     } else if (m.event === "stop") {
       void this.finish("stream stopped");
     }
@@ -198,7 +220,7 @@ export class CallSession {
   private waitPlayed(): Promise<void> {
     if (!this.speaking) return Promise.resolve();
     const name = `cp${++this.seq}`;
-    const estimateMs = Math.ceil((this.bytesQueued / 8000) * 1000) + 1500; // 8 kHz mu-law = 8000 bytes/s
+    const estimateMs = Math.ceil((this.bytesQueued / 8000) * 1000) + 400; // 8 kHz mu-law = 8000 bytes/s + 400ms network buffer
     return new Promise<void>((resolve) => {
       const done = () => {
         if (this.pendingCheckpoint?.name === name) this.pendingCheckpoint = null;
@@ -351,6 +373,14 @@ export class CallSession {
       const replyText = fullText || spoken.join(" ");
       if (replyText) log.info("assistant reply", { reply: replyText, callId: this.session?.callId });
       this.messages.push({ role: "assistant", content: fullText || null, ...(calls.length ? { tool_calls: calls } : {}) });
+
+      // If booking was completed during this call or the reply contains a goodbye/closing, end the call automatically
+      const isGoodbye = /(thank you for calling|thanks for calling|take care.*bye|have a (great|wonderful|good|nice) day|goodbye|bye[!.]?$)/i.test(replyText);
+      if (this.bookingCompleted || isGoodbye) {
+        log.info("auto-ending call after booking or goodbye", { bookingCompleted: this.bookingCompleted, isGoodbye, callId: this.session?.callId });
+        this.endRequested = true;
+      }
+
       if (!calls.length) break;
 
       // Dead air while we look something up feels robotic: say a quick bridge if the AI didn't already.
@@ -367,6 +397,10 @@ export class CallSession {
           result = await api.tool(name, this.session.callId, args);
           log.info("tool", { name, ok: result.ok !== false, callId: this.session.callId });
           runAgain = true;
+          if (name === "book_appointment" && result.ok !== false) {
+            this.bookingCompleted = true;
+            this.sendBookingSms(args, result);
+          }
         } else if (name === "end_call") {
           this.endRequested = true;
           result = { ok: true };
@@ -422,7 +456,35 @@ export class CallSession {
     }
   }
 
+  private sendBookingSms(args: Record<string, unknown>, result: Record<string, any>) {
+    try {
+      const rawCallback = typeof args.callbackPhone === "string" ? args.callbackPhone.trim() : "";
+      const isMeaningfulPhone = rawCallback.replace(/\D/g, "").length >= 10;
+      const phoneToUse = isMeaningfulPhone ? rawCallback : this.info.from;
+      const targetPhone = plivo.normalizePhone(phoneToUse);
+
+      const clinicRaw = this.info.direction === "OUTBOUND" ? this.info.from : this.info.to;
+      const clinicPhone = plivo.normalizePhone(this.session?.clinic?.aiPhoneNumber || clinicRaw);
+
+      if (!targetPhone || !clinicPhone || !plivo.canSendSms()) {
+        log.warn("cannot send SMS, missing phone number or Plivo credentials", { targetPhone, clinicPhone, canSend: plivo.canSendSms() });
+        return;
+      }
+      const clinicName = this.session?.clinic?.name || "Demo Family Dental";
+      const rawWhen = (result.when as string) || (result.startAt as string) || (args.startAt as string) || "";
+      const when = formatHumanWhen(rawWhen);
+      const body = `${clinicName}: Your dental appointment is confirmed for ${when}. If you need to make changes or have questions, please call us. Thank you!`;
+      plivo.sendSms(clinicPhone, targetPhone, body)
+        .then(() => log.info("booking confirmation SMS sent via Plivo", { to: targetPhone, from: clinicPhone, callId: this.session?.callId }))
+        .catch((e) => log.error("failed to send booking SMS via Plivo", { err: (e as Error).message, to: targetPhone, callId: this.session?.callId }));
+    } catch (e) {
+      log.error("error preparing booking SMS", { err: (e as Error).message, callId: this.session?.callId });
+    }
+  }
+
   async hangup(): Promise<void> {
+    this.endRequested = true;
+    try { this.stt.close(); } catch {}
     try { await plivo.hangupCall(this.callUuid); } catch (e) { log.warn("hangup failed", { err: (e as Error).message }); }
     await this.finish("ended by AI");
   }
