@@ -97,10 +97,13 @@ export class CallSession {
     this.messages.push({ role: "system", content: buildPrompt(this.session) });
 
     this.stt.on("interim", (text) => {
+      if (this.endRequested || this.finished) return; // call is ending, ignore input
       this.cancelPendingCommit(); // still talking
       if (this.isAiTalking() && !this.isGreetingPlaying && words(text) >= 2 && !BACKCHANNEL.test(text.trim())) this.interrupt();
     });
     this.stt.on("final", (text, speechFinal) => {
+      // Once end_call is requested, ignore ALL further caller input — call is ending
+      if (this.endRequested || this.finished) return;
       if (text) {
         this.cancelPendingCommit();
         const t = text.trim();
@@ -123,7 +126,7 @@ export class CallSession {
       if (speechFinal && !this.isGreetingPlaying) this.scheduleCommit();
     });
     this.stt.on("utteranceEnd", () => {
-      if (!this.isGreetingPlaying) this.commitUserTurn();
+      if (!this.isGreetingPlaying && !this.endRequested) this.commitUserTurn();
     });
     this.stt.on("error", (e) => {
       if (!this.finished) log.warn("stt error", { err: e.message, callId: this.session.callId });
@@ -257,6 +260,8 @@ export class CallSession {
   }
 
   private respond() {
+    // Once end_call has been triggered, never start another LLM generation
+    if (this.endRequested || this.finished || this.transferring) return;
     const ctrl = new AbortController();
     this.abort = ctrl;
     // A slow LLM shouldn't mean silence: after a beat, a short "Mm-hmm." like a person thinking
