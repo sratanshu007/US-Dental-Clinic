@@ -8,23 +8,28 @@ function req(name: string): string {
 }
 const env = (name: string, fallback = "") => process.env[name] ?? fallback;
 
-function normalizeUrl(url: string, defaultProtocol = "https://"): string {
+export function normalizeUrl(url: string): string {
   if (!url) return "";
-  let trimmed = url.trim().replace(/\/$/, "");
-  if (trimmed.startsWith("http://localhost") || trimmed.startsWith("https://localhost") || trimmed.includes("localhost:")) {
-    return trimmed.startsWith("http") ? trimmed : `http://${trimmed}`;
+  const trimmed = url.trim().replace(/\/$/, "");
+  // Always respect explicit http:// or https:// scheme (critical for http://127.0.0.1:4010, VPS internal URLs, etc.)
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
   }
-  let host = trimmed.replace(/^https?:\/\//, "");
-  if (host === "dental-api" || host.startsWith("dental-api:")) {
-    host = "dental-api-7h2u.onrender.com";
-  } else if (!host.includes(".")) {
-    host = `${host}.onrender.com`;
+  const bare = trimmed.split("/")[0];
+  if (
+    bare.startsWith("localhost") ||
+    bare.startsWith("127.0.0.1") ||
+    bare.startsWith("0.0.0.0") ||
+    !bare.includes(".")
+  ) {
+    return `http://${trimmed}`;
   }
-  return `https://${host}`;
+  return `https://${trimmed}`;
 }
 
-const rawPublicUrl = env("PUBLIC_URL") || env("RENDER_EXTERNAL_URL") || "https://dental-voice-pfb7.onrender.com";
-const rawApiUrl = env("API_URL") || env("BACKEND_API_URL") || "https://dental-api-7h2u.onrender.com";
+const rawPublicUrl = env("PUBLIC_URL") || env("RENDER_EXTERNAL_URL") || "http://127.0.0.1:7860";
+const rawApiUrl = env("API_URL") || env("BACKEND_API_URL") || "http://127.0.0.1:4010";
+export const hasExplicitApiUrl = !!(env("API_URL") || env("BACKEND_API_URL"));
 
 // Strictly pinned to OpenAI gpt-4o-mini - no fallback models or alternate providers
 const llmApiKey = env("OPENAI_API_KEY");

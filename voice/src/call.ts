@@ -91,8 +91,20 @@ export class CallSession {
   private thinkTurn = 0;
   private isGreetingPlaying = false;
   private bookingCompleted = false;
+  private sessionPromise: Promise<Session> | null = null;
 
   constructor(private ws: WebSocket, private streamId: string, private callUuid: string, private info: CallInfo) {}
+
+  private async ensureRealSession(): Promise<void> {
+    if (!this.session?.isDemoFallback) return;
+    try {
+      const recovered = await api.startCall(this.info.direction, this.info.from, this.info.to, this.callUuid, this.info.taskId);
+      if (!recovered.isDemoFallback) {
+        this.session = recovered;
+        log.info("recovered real API call session from demo fallback", { callId: recovered.callId });
+      }
+    } catch { /* best effort */ }
+  }
 
   async start(): Promise<void> {
     // Open speech sockets right away, in parallel with fetching the session
@@ -106,8 +118,9 @@ export class CallSession {
     this.ws.on("message", (raw) => this.onPlivoMessage(raw.toString()));
     this.ws.on("close", () => void this.finish("caller hung up"));
 
+    this.sessionPromise = this.info.session ?? api.startCall(this.info.direction, this.info.from, this.info.to, this.callUuid, this.info.taskId);
     try {
-      this.session = await (this.info.session ?? api.startCall(this.info.direction, this.info.from, this.info.to, this.callUuid, this.info.taskId));
+      this.session = await this.sessionPromise;
     } catch (e) {
       log.error("could not start call session", { err: (e as Error).message });
       try { this.stt.close(); } catch {}
@@ -115,7 +128,12 @@ export class CallSession {
       try { this.ws.close(); } catch {}
       return;
     }
-    log.info("call started", { callId: this.session.callId, purpose: this.session.purpose, direction: this.info.direction });
+    log.info("call started", {
+      callId: this.session.callId,
+      purpose: this.session.purpose,
+      direction: this.info.direction,
+      persisted: !this.session.isDemoFallback,
+    });
     this.messages.push({ role: "system", content: buildPrompt(this.session) });
 
     this.stt.on("interim", (text) => {
@@ -394,12 +412,17 @@ export class CallSession {
         try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { /* bad JSON from model */ }
         let result: Record<string, unknown>;
         if (API_TOOLS.has(name)) {
+          if (name === "book_appointment" && this.session.isDemoFallback) {
+            await this.ensureRealSession();
+          }
           result = await api.tool(name, this.session.callId, args);
-          log.info("tool", { name, ok: result.ok !== false, callId: this.session.callId });
+          log.info("tool", { name, ok: result.ok !== false, persisted: !result._fallback, callId: this.session.callId });
           runAgain = true;
           if (name === "book_appointment" && result.ok !== false) {
             this.bookingCompleted = true;
-            this.sendBookingSms(args, result);
+            if (result.smsSent !== true) {
+              this.sendBookingSms(args, result);
+            }
           }
         } else if (name === "end_call") {
           this.endRequested = true;
@@ -507,7 +530,7 @@ export class CallSession {
   }
 
   async finish(reason: string, closeSocket = true): Promise<void> {
-    if (this.finished || !this.session) return;
+    if (this.finished) return;
     this.finished = true;
     this.cancelPendingCommit();
     if (this.maxTimer) clearTimeout(this.maxTimer);
@@ -516,9 +539,29 @@ export class CallSession {
     this.stt.close();
     this.tts.close();
     if (closeSocket) try { this.ws.close(); } catch { /* ignore */ }
+    if (!this.session && this.sessionPromise) {
+      try {
+        this.session = await Promise.race([
+          this.sessionPromise,
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("session timeout")), 4000)),
+        ]);
+      } catch { /* session never started */ }
+    }
+    if (!this.session) return;
+    if (this.session.isDemoFallback) {
+      await this.ensureRealSession();
+    }
     const transcript = this.transcript();
     const summary = await summarize(transcript);
-    await api.endCall(this.session.callId, transcript, summary, Math.round((Date.now() - this.started) / 1000));
-    log.info("call ended", { callId: this.session.callId, reason, avgReplyMs: this.avgLatencyMs });
+    if (!this.session.isDemoFallback) {
+      await api.endCall(this.session.callId, transcript, summary, Math.round((Date.now() - this.started) / 1000));
+    } else {
+      log.error("call ended in demo fallback mode — call record & transcript were NOT saved to Neon", {
+        callId: this.session.callId,
+        reason,
+        apiUrl: config.apiUrl,
+      });
+    }
+    log.info("call ended", { callId: this.session.callId, reason, avgReplyMs: this.avgLatencyMs, persisted: !this.session.isDemoFallback });
   }
 }

@@ -248,8 +248,24 @@ function onMedia(ws: WebSocket, callUuid: string, info: Pending) {
 
 if (require.main === module) {
   server.listen(config.port, () => {
-    log.info(`voice agent listening on :${config.port}`, { env: config.env, llm: config.llm.provider, model: config.llm.model });
+    log.info(`voice agent listening on :${config.port}`, {
+      env: config.env,
+      llm: config.llm.provider,
+      model: config.llm.model,
+      apiUrl: config.apiUrl,
+      publicUrl: config.publicUrl,
+    });
     warmFillers(); // "let me check…" phrases ready before the first call
+    void api.apiReady().then((r) => {
+      if (r.ok) {
+        log.info("API connectivity verified (calls & transcripts will save to Neon)", { apiUrl: config.apiUrl });
+      } else {
+        log.error("API connectivity FAILED — calls will NOT save to Neon until API_URL/INTERNAL_API_KEY is fixed!", {
+          apiUrl: config.apiUrl,
+          error: r.error,
+        });
+      }
+    });
   });
   const stop = () => {
     log.info("shutting down: finishing active calls");

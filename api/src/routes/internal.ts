@@ -2,6 +2,7 @@
 // Every tool call is tied to a call record, and the AI can only touch appointments that
 // belong to the patient on that call (matched by phone number) — never anyone else's.
 import { Router } from "express";
+import { config as appConfig } from "../config";
 import { and, asc, eq, gte, inArray, sql } from "drizzle-orm";
 import { DateTime } from "luxon";
 import { z } from "zod";
@@ -260,7 +261,12 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
           }
         }
         await log("BOOKED", appt.id);
-        return res.json({ ok: true, appointmentId: appt.id, when: speakable(appt.startAt, tz) });
+        return res.json({
+          ok: true,
+          appointmentId: appt.id,
+          when: speakable(appt.startAt, tz),
+          smsSent: !appConfig.dryRun && clinic.smsEnabled,
+        });
       } catch (e) {
         if (e instanceof HttpError && e.status === 409) return res.json({ ok: false, error: "That time was just taken. Check availability again and offer other times." });
         throw e;

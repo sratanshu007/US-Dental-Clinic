@@ -6,19 +6,23 @@ function required(name: string): string {
   return v;
 }
 
-function normalizeUrl(url: string, defaultProtocol = "https://"): string {
+function normalizeUrl(url: string): string {
   if (!url) return "";
-  let trimmed = url.trim().replace(/\/$/, "");
-  if (trimmed.startsWith("http://localhost") || trimmed.startsWith("https://localhost") || trimmed.includes("localhost:")) {
-    return trimmed.startsWith("http") ? trimmed : `http://${trimmed}`;
+  const trimmed = url.trim().replace(/\/$/, "");
+  // Always respect explicit http:// or https:// scheme
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
   }
-  let host = trimmed.replace(/^https?:\/\//, "");
-  if (host === "dental-voice" || host.startsWith("dental-voice:")) {
-    host = "dental-voice-pfb7.onrender.com";
-  } else if (!host.includes(".")) {
-    host = `${host}.onrender.com`;
+  const bare = trimmed.split("/")[0];
+  if (
+    bare.startsWith("localhost") ||
+    bare.startsWith("127.0.0.1") ||
+    bare.startsWith("0.0.0.0") ||
+    !bare.includes(".")
+  ) {
+    return `http://${trimmed}`;
   }
-  return `https://${host}`;
+  return `https://${trimmed}`;
 }
 
 export const config = {

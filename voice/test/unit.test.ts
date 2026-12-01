@@ -49,3 +49,12 @@ test("normalizePhone handles standard US and international numbers", async () =>
   assert.equal(normalizePhone("(210) 555-1234"), "+12105551234");
   assert.equal(normalizePhone("invalid"), null);
 });
+
+test("normalizeUrl preserves explicit http schemes for local/VPS endpoints", async () => {
+  const { normalizeUrl } = await import("../src/config");
+  assert.equal(normalizeUrl("http://127.0.0.1:4010/"), "http://127.0.0.1:4010");
+  assert.equal(normalizeUrl("http://localhost:4010"), "http://localhost:4010");
+  assert.equal(normalizeUrl("http://api:4000"), "http://api:4000");
+  assert.equal(normalizeUrl("127.0.0.1:4010"), "http://127.0.0.1:4010");
+  assert.equal(normalizeUrl("api.example.com"), "https://api.example.com");
+});
