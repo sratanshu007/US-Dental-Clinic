@@ -13,14 +13,14 @@ const str = (description?: string) => (description ? { type: "string", descripti
 
 export const TOOLS = {
   check_availability: def("check_availability",
-    "Find open appointment times. Call with no date to get the next available times, or with a date (YYYY-MM-DD) for that day.", {
+    "ONLY call this when the caller asks for a specific date, time of day, or dentist NOT already shown in Upcoming available appointment slots, or when a slot was just taken. Never call this when suitable times are already in Upcoming available appointment slots.", {
       date: str("Day in YYYY-MM-DD (clinic local). Omit for the soonest openings."),
       partOfDay: { type: "string", enum: ["morning", "afternoon", "evening", "any"], description: "Caller's preference." },
       serviceId: str("serviceId from the services list, if known."),
       providerId: str("providerId if the caller asked for a specific dentist."),
     }),
   book_appointment: def("book_appointment", "Book a dental appointment ONLY after repeating the name, day, and time and receiving a clear yes from the caller. Only requires Name and Phone number.", {
-    startAt: str("Exact startAt value returned by check_availability."),
+    startAt: str("Exact startAt value from Upcoming available appointment slots or check_availability."),
     firstName: str("Caller's first name."),
     lastName: str("Caller's last name if provided."),
     callbackPhone: str("Caller's 10-digit phone number (omit if using the number they are calling from)."),

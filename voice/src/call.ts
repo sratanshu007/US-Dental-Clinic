@@ -41,6 +41,8 @@ const normalizeSpeech = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, "
 
 // "Listening noises" — not a real interruption while the AI is talking
 const BACKCHANNEL = /^(ok(ay)?|k|yeah|yep|yes|uh[- ]?huh|mm[- ]?hmm|mhm|hmm|right|sure|alright|all right|got it|cool|great|i see|oh|ah|aha)[.!,]?$/i;
+// Pure line check-ins while a lookup is finishing
+const CHECK_IN = /^(hello|hi|hey|are you there|you there|still there|can you hear me|hello there)[?.!,\s]*$/i;
 // Sounds like they're not done yet (conjunctions, hesitations, phone prefixes)
 const INCOMPLETE = /(\b(and|but|so|or|because|um+|uh+|uhh+|er+|like|my name is|my number is|phone number is|number is|call me at|it's|it is|i'm|i am|i want|i'd like|i need|can i|could i|what about|how about|tomorrow at|today at|around|between|the|a|to|for|at|on|with|is)|,)\s*$/i;
 
@@ -111,7 +113,7 @@ export class CallSession {
   private async ensureRealSession(): Promise<void> {
     if (!this.session?.isDemoFallback) return;
     try {
-      const recovered = await api.startCall(this.info.direction, this.info.from, this.info.to, this.callUuid, this.info.taskId);
+      const recovered = await api.startCall(this.info.direction, this.info.from, this.info.to, this.callUuid, this.info.taskId, { timeoutMs: 4000 });
       if (!recovered.isDemoFallback) {
         this.session = recovered;
         log.info("recovered real API call session from demo fallback", { callId: recovered.callId });
@@ -160,7 +162,8 @@ export class CallSession {
         }
         return;
       }
-      if (this.isAiTalking() && !this.isGreetingPlaying && words(text) >= 2 && !BACKCHANNEL.test(text.trim())) {
+      // Only barge in from interim speech while AI audio is actively playing (never abort a pending LLM reply on interim noise)
+      if (this.speaking && !this.isGreetingPlaying && words(text) >= 2 && !BACKCHANNEL.test(text.trim())) {
         if (!this.isLikelyEcho(text)) this.interrupt();
       }
     });
@@ -192,9 +195,9 @@ export class CallSession {
         }
         if (this.isAiTalking() && !this.userBuf && BACKCHANNEL.test(t)) return; // "okay" while AI talks: just listening
         if (this.isGreetingPlaying) {
-          // While opening greeting is playing, ignore minor line noise/echo.
-          // Only if caller clearly interrupts with 3+ words do we cut greeting and listen.
-          if (words(t) >= 3) {
+          // While opening greeting is playing, ignore single-word noise/backchannels.
+          // If caller clearly speaks 2+ non-backchannel words, stop greeting and capture their request.
+          if (words(t) >= 2 && !BACKCHANNEL.test(t)) {
             this.isGreetingPlaying = false;
             this.interrupt();
             this.userBuf = `${this.userBuf} ${t}`.trim();
@@ -228,8 +231,10 @@ export class CallSession {
       this.isGreetingPlaying = true;
       this.playAudio(await cachedAudio(opening));
       this.waitPlayed().finally(() => {
-        this.isGreetingPlaying = false;
-        this.userBuf = ""; // Clear any background noise or acoustic echo that occurred during greeting
+        if (this.isGreetingPlaying) {
+          this.isGreetingPlaying = false;
+          this.userBuf = ""; // Clear any background noise or acoustic echo that occurred during greeting
+        }
       });
     } catch (e) {
       this.isGreetingPlaying = false;
@@ -268,8 +273,8 @@ export class CallSession {
   private isLikelyEcho(text: string): boolean {
     if (!this.speaking && Date.now() - this.lastSpokeAt > 800) return false;
     const norm = normalizeSpeech(text);
-    if (words(norm) < 4) return false;
-    return this.recentAiTexts.some((ai) => ai.includes(norm) || (norm.length >= 18 && norm.includes(ai)));
+    if (words(norm) < 6 || norm.length < 28) return false;
+    return this.recentAiTexts.some((ai) => ai.includes(norm) || norm.includes(ai));
   }
 
   private playAudio(chunk: Buffer) {
@@ -409,37 +414,41 @@ export class CallSession {
   private queueSpeech(sentence: string, signal: AbortSignal, spoken: string[]) {
     spoken.push(sentence);
     this.recordAiText(sentence);
-    if (!this.tts.unavailable) {
-      // The socket keeps order itself; send right away so synthesis overlaps generation
-      const p = this.tts.say(sentence);
-      this.ttsChain = this.ttsChain.then(() => p);
-      return;
-    }
-    this.ttsChain = this.ttsChain.then(async () => {
-      if (signal.aborted) return;
+    const speakHttps = async () => {
+      if (signal.aborted || this.finished) return;
       try {
         for await (const chunk of speak(sentence, signal)) {
-          if (signal.aborted) return;
+          if (signal.aborted || this.finished) return;
           this.playAudio(chunk);
         }
       } catch (e) {
         if (!signal.aborted) log.warn("tts failed", { err: (e as Error).message });
       }
-    });
+    };
+    if (!this.tts.unavailable) {
+      // The socket keeps order itself; send right away so synthesis overlaps generation
+      const p = this.tts.say(sentence);
+      this.ttsChain = this.ttsChain.then(async () => {
+        const res = await p;
+        if (res === "failed") await speakHttps();
+      });
+      return;
+    }
+    this.ttsChain = this.ttsChain.then(speakHttps);
   }
 
   /** A short bridge phrase before a lookup, from cached audio (instant). */
-  private async filler(tool: string, signal: AbortSignal) {
+  private async filler(tool: string, signal: AbortSignal): Promise<string | null> {
     const list = FILLERS[tool] ?? FILLERS.default;
     const text = list[this.fillerTurn++ % list.length];
     try {
       this.recordAiText(text);
       const audio = await cachedAudio(text);
       await this.ttsChain; // after anything already queued
-      if (signal.aborted || this.queuedDuringLookup.length > 0) return;
+      if (signal.aborted || this.queuedDuringLookup.length > 0) return null;
       this.playAudio(audio);
-      this.messages.push({ role: "assistant", content: text });
-    } catch { /* not worth failing the turn */ }
+      return text;
+    } catch { return null; }
   }
 
   private async generate(signal: AbortSignal): Promise<void> {
@@ -473,7 +482,7 @@ export class CallSession {
       if (!calls.length) {
         if (replyText) this.messages.push({ role: "assistant", content: replyText });
         const isClosingGoodbye = /\b(goodbye|bye[- ]?bye|bye[!.]?$|have a (great|wonderful|good|nice) (day|evening|weekend)|take care[!.]?$)\b/i.test(replyText);
-        if (this.bookingCompleted || isClosingGoodbye) {
+        if ((this.bookingCompleted && !/\?\s*$/.test(replyText)) || isClosingGoodbye) {
           log.info("auto-ending call after booking or goodbye", { bookingCompleted: this.bookingCompleted, isClosingGoodbye, callId: this.session?.callId });
           this.endRequested = true;
         }
@@ -490,7 +499,7 @@ export class CallSession {
       try {
         // Dead air while we look something up feels robotic: say a quick bridge if the AI didn't already.
         const lookup = calls.find((c) => API_TOOLS.has(c.function.name as ToolName) && c.function.name !== "opt_out_calls");
-        const fillerDone = lookup && !spoken.length ? this.filler(lookup.function.name, signal) : Promise.resolve();
+        const fillerPromise = lookup && !spoken.length ? this.filler(lookup.function.name, signal) : Promise.resolve(null);
 
         let runAgain = false;
         let endToolCalled = false;
@@ -533,11 +542,11 @@ export class CallSession {
           }
           return { role: "tool" as const, tool_call_id: c.id, content: JSON.stringify(result) };
         }));
-        await fillerDone;
+        const fillerText = await fillerPromise;
         if (this.finished) return;
 
         // Always push assistant (tool_calls) AND tool results atomically so history is never left unpaired
-        this.messages.push({ role: "assistant", content: fullText || null, tool_calls: calls });
+        this.messages.push({ role: "assistant", content: fullText || fillerText || null, tool_calls: calls });
         this.messages.push(...results);
 
         // If the AI invoked both book_appointment and end_call before verbally confirming, speak confirmation first
@@ -545,11 +554,15 @@ export class CallSession {
           this.endRequested = true;
         }
 
-        // Append any words caller spoke during lookup so the AI answers both the tool result and the caller
+        // Append substantive caller words spoken during lookup (ignore pure "hello?" check-ins so the AI delivers the tool answer)
         if (this.queuedDuringLookup.length > 0 && !this.endRequested) {
-          const callerSaid = this.queuedDuringLookup.splice(0).join(" ").trim();
-          if (callerSaid) {
-            this.messages.push({ role: "user", content: callerSaid });
+          const substantive = this.queuedDuringLookup
+            .splice(0)
+            .filter((q) => !CHECK_IN.test(q))
+            .join(" ")
+            .trim();
+          if (substantive) {
+            this.messages.push({ role: "user", content: substantive });
           }
         }
 

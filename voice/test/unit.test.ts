@@ -88,3 +88,36 @@ test("US dental clinic prompts enforce confirmation gate, clinic data, and DEMO_
   assert.equal(LOOKUP_REASSURE, "Yes, I'm here. Just checking that for you.");
   assert.match(ERROR_FALLBACK, /Sorry, I'm having a little trouble/);
 });
+
+test("prompts include pre-loaded upcoming slots and offer them without check_availability", async () => {
+  const { buildPrompt } = await import("../src/prompts");
+  const { DEFAULT_DEMO_SESSION, buildFallbackUpcomingSlots } = await import("../src/apiClient");
+
+  assert.ok(Array.isArray(DEFAULT_DEMO_SESSION.upcomingSlots) && DEFAULT_DEMO_SESSION.upcomingSlots.length >= 2);
+  const sundayOnly = buildFallbackUpcomingSlots({ timezone: "America/Chicago", businessHours: { sun: [], mon: [["09:00", "17:00"]] } }, [{ id: "p1", name: "Dr. A" }], { date: "2026-12-06" });
+  assert.equal(sundayOnly.length, 0, "closed days produce no fallback slots");
+
+  const prev = process.env.DEMO_MODE;
+  try {
+    process.env.DEMO_MODE = "0";
+    const prod = buildPrompt(DEFAULT_DEMO_SESSION);
+    assert.match(prod, /Upcoming available appointment slots/);
+    assert.match(prod, /startAt=/);
+    assert.match(prod, /WITHOUT calling check_availability/i);
+
+    process.env.DEMO_MODE = "1";
+    const demo = buildPrompt(DEFAULT_DEMO_SESSION);
+    assert.match(demo, /Upcoming available appointment slots/);
+    assert.match(demo, /without calling check_availability/i);
+  } finally {
+    if (prev === undefined) delete process.env.DEMO_MODE;
+    else process.env.DEMO_MODE = prev;
+  }
+});
+
+test("TtsStream.clear() is a safe no-op when idle so subsequent audio is not dropped", async () => {
+  const { TtsStream } = await import("../src/tts");
+  const stream = new TtsStream();
+  stream.clear();
+  assert.equal((stream as any).clearing, false);
+});

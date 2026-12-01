@@ -59,8 +59,8 @@ export const config = {
     model: llmModel,
     summaryModel,
     temperature: Number(env("LLM_TEMPERATURE", "0.4")),
-    // Phone replies are short; keeps answers to 1-2 sentences while safely allowing tool call JSON
-    maxTokens: Number(env("LLM_MAX_TOKENS", "120")),
+    // Phone replies are short; keeps answers to 1-2 sentences while safely allowing full tool call JSON
+    maxTokens: Number(env("LLM_MAX_TOKENS", "220")),
   },
 
   deepgram: {

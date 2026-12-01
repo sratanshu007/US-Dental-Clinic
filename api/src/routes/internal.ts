@@ -19,7 +19,7 @@ import { addTask, createLead, logActivity, openLeadForPhone, setStage } from "..
 import { notifyClinic } from "../services/notify";
 import { billingAllowsService, features } from "../services/plans";
 import {
-  bookAppointment, findNextSlots, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
+  bookAppointment, findNextSlots, findSessionSlots, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
 } from "../services/scheduling";
 
 export const internalRouter = Router();
@@ -103,21 +103,26 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   }
 
   const clinic = await getClinic(clinicId);
-  const [call] = await db.insert(schema.calls).values({
-    clinicId, patientId: patient?.id, appointmentId, taskId: b.taskId ?? null, plivoCallUuid: b.plivoCallUuid ?? null,
-    direction: b.direction, purpose, fromNumber: b.from, toNumber: b.to,
-  }).returning();
   const f = features(clinic);
 
-  const services = await db.query.services.findMany({
-    where: and(eq(schema.services.clinicId, clinicId), eq(schema.services.active, true)),
-  });
-  const providers = await db.query.providers.findMany({
-    where: and(eq(schema.providers.clinicId, clinicId), eq(schema.providers.active, true)),
-  });
+  const [[call], services, providers] = await Promise.all([
+    db.insert(schema.calls).values({
+      clinicId, patientId: patient?.id, appointmentId, taskId: b.taskId ?? null, plivoCallUuid: b.plivoCallUuid ?? null,
+      direction: b.direction, purpose, fromNumber: b.from, toNumber: b.to,
+    }).returning(),
+    db.query.services.findMany({
+      where: and(eq(schema.services.clinicId, clinicId), eq(schema.services.active, true)),
+    }),
+    db.query.providers.findMany({
+      where: and(eq(schema.providers.clinicId, clinicId), eq(schema.providers.active, true)),
+    }),
+  ]);
   const now = DateTime.now().setZone(clinic.timezone);
 
-  await audit(null, { action: "CALL_STARTED", entity: "call", entityId: call.id, clinicId, meta: { direction: b.direction, purpose } }, AGENT);
+  const [upcomingSlots] = await Promise.all([
+    findSessionSlots({ clinic, services, providers }).catch(() => []),
+    audit(null, { action: "CALL_STARTED", entity: "call", entityId: call.id, clinicId, meta: { direction: b.direction, purpose } }, AGENT),
+  ]);
 
   res.json({
     callId: call.id,
@@ -132,6 +137,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     },
     services: services.map((s) => ({ id: s.id, name: s.name, durationMin: s.durationMin, description: s.description })),
     providers: providers.map((p) => ({ id: p.id, name: p.name, title: p.title })),
+    upcomingSlots,
     // Inbound: caller ID can be spoofed, so the agent only learns whether the number is known.
     // Details come from find_my_appointments after the caller gives their first name.
     // Outbound: we dialed a number on file; the agent confirms it is talking to this person first.

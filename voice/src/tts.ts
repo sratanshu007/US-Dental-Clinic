@@ -88,13 +88,15 @@ export function warmFillers(): void {
 
 // ---------------- streaming socket ----------------
 export interface TtsEvents { audio: [chunk: Buffer]; error: [err: Error] }
+export type TtsSayResult = "flushed" | "cleared" | "failed";
 
 export class TtsStream extends EventEmitter<TtsEvents> {
   private ws: WebSocket | null = null;
   private open = false;
   private failed = false;
   private clearing = false;
-  private waiters: Array<() => void> = [];
+  private hasActiveSpeak = false;
+  private waiters: Array<(r: TtsSayResult) => void> = [];
   private outbox: string[] = [];
   private clearTimer: NodeJS.Timeout | undefined;
 
@@ -114,15 +116,25 @@ export class TtsStream extends EventEmitter<TtsEvents> {
       }
       let m: any;
       try { m = JSON.parse(data.toString()); } catch { return; }
-      if (m.type === "Flushed") this.waiters.shift()?.();
-      else if (m.type === "Cleared") { this.clearing = false; clearTimeout(this.clearTimer); }
-      else if (m.type === "Warning" || m.type === "Error") log.warn("tts stream message", { type: m.type, code: m.err_code ?? m.code });
+      if (m.type === "Flushed") {
+        this.waiters.shift()?.("flushed");
+        if (this.waiters.length === 0) this.hasActiveSpeak = false;
+      } else if (m.type === "Cleared") {
+        this.clearing = false;
+        this.hasActiveSpeak = false;
+        clearTimeout(this.clearTimer);
+      } else if (m.type === "Warning" || m.type === "Error") {
+        log.warn("tts stream message", { type: m.type, code: m.err_code ?? m.code });
+      }
     });
     const fail = (e?: Error) => {
       if (this.failed) return;
       this.failed = true;
       this.open = false;
-      for (const w of this.waiters.splice(0)) w();
+      this.hasActiveSpeak = false;
+      this.clearing = false;
+      clearTimeout(this.clearTimer);
+      for (const w of this.waiters.splice(0)) w("failed");
       if (e) this.emit("error", e);
     };
     ws.on("error", (e) => fail(e as Error));
@@ -138,24 +150,40 @@ export class TtsStream extends EventEmitter<TtsEvents> {
     else this.outbox.push(m);
   }
 
-  /** Synthesize a sentence; resolves when all its audio has been received. */
-  say(text: string): Promise<void> {
-    if (this.unavailable) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      this.waiters.push(resolve);
+  /** Synthesize a sentence; resolves with whether audio flushed, was cleared, or failed. */
+  say(text: string): Promise<TtsSayResult> {
+    if (this.unavailable) return Promise.resolve("failed");
+    return new Promise<TtsSayResult>((resolve) => {
+      let settled = false;
+      const done = (r: TtsSayResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(r);
+      };
+      this.hasActiveSpeak = true;
+      this.waiters.push(done);
       this.send({ type: "Speak", text });
       this.send({ type: "Flush" });
       // Never hang a call on a lost reply
-      setTimeout(resolve, 15_000).unref();
+      const timer = setTimeout(() => {
+        const idx = this.waiters.indexOf(done);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        if (this.waiters.length === 0) this.hasActiveSpeak = false;
+        done("failed");
+      }, 15_000);
+      timer.unref();
     });
   }
 
-  /** Barge-in: drop anything not yet received. */
+  /** Barge-in: drop anything not yet received. No-op if nothing was sent to the stream. */
   clear(): void {
     if (this.unavailable) return;
+    if (!this.hasActiveSpeak && this.waiters.length === 0) return;
     this.clearing = true; // drop late audio from the cut-off reply until Deepgram confirms "Cleared"
+    this.hasActiveSpeak = false;
     this.outbox = this.outbox.filter((m) => !m.includes('"Speak"') && !m.includes('"Flush"'));
-    for (const w of this.waiters.splice(0)) w();
+    for (const w of this.waiters.splice(0)) w("cleared");
     this.send({ type: "Clear" });
     clearTimeout(this.clearTimer);
     this.clearTimer = setTimeout(() => (this.clearing = false), 1500);
@@ -167,5 +195,8 @@ export class TtsStream extends EventEmitter<TtsEvents> {
       this.ws?.close();
     } catch { /* ignore */ }
     this.failed = true;
+    this.hasActiveSpeak = false;
+    clearTimeout(this.clearTimer);
+    for (const w of this.waiters.splice(0)) w("failed");
   }
 }
