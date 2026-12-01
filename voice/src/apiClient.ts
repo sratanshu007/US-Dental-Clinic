@@ -76,6 +76,26 @@ export interface Session {
   isDemoFallback?: boolean;
 }
 
+function currentClinicTime(timeZone = "America/Chicago"): { nowLocal: string; todayISO: string } {
+  const now = new Date();
+  const fmtDate = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
+  const fmtLocal = new Intl.DateTimeFormat("en-US", {
+    timeZone, weekday: "long", month: "long", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit",
+  });
+  return { todayISO: fmtDate.format(now), nowLocal: fmtLocal.format(now) };
+}
+
+function formatFallbackWhen(dateISO: string, timeLabel: string): string {
+  try {
+    const [y, m, d] = dateISO.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+    const dayStr = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "long", month: "long", day: "numeric" }).format(dt);
+    return `${dayStr} at ${timeLabel}`;
+  } catch {
+    return `${dateISO} at ${timeLabel}`;
+  }
+}
+
 export const DEFAULT_DEMO_SESSION: Session = {
   callId: `demo_${Date.now()}`,
   purpose: "RECEPTION",
@@ -83,19 +103,27 @@ export const DEFAULT_DEMO_SESSION: Session = {
   clinic: {
     name: "Demo Family Dental",
     address: "123 Main St, San Antonio, TX",
+    website: "https://demofamilydental.com",
     businessHours: {
       mon: [["08:00", "17:00"]], tue: [["08:00", "17:00"]], wed: [["08:00", "17:00"]],
-      thu: [["08:00", "17:00"]], fri: [["08:00", "14:00"]], sat: [["09:00", "13:00"]], sun: [],
+      thu: [["08:00", "17:00"]], fri: [["08:00", "17:00"]], sat: [["09:00", "13:00"]], sun: [],
     },
-    nowLocal: "10:00 AM",
-    todayISO: new Date().toISOString().split("T")[0],
+    extraInstructions:
+      "We accept most PPO insurance including Delta Dental, Cigna, Aetna, MetLife, and BlueCross BlueShield (we do not accept Medicaid). " +
+      "New patient special: comprehensive exam, X-rays, and cleaning for $99 without insurance. Routine cleaning is $120-$150, fillings $150-$300, whitening $299, Invisalign consultations are free. " +
+      "Free parking is available right behind the building. Same-day emergency appointments are kept open for tooth pain or swelling.",
+    nowLocal: currentClinicTime().nowLocal,
+    todayISO: currentClinicTime().todayISO,
     transferNumber: null,
   },
   services: [
     { id: "s1", name: "New patient exam & cleaning", durationMin: 60 },
-    { id: "s2", name: "Cleaning", durationMin: 45 },
+    { id: "s2", name: "Cleaning & check-up", durationMin: 45 },
     { id: "s3", name: "Emergency / tooth pain", durationMin: 30 },
-    { id: "s4", name: "Consultation", durationMin: 30 },
+    { id: "s4", name: "Fillings & crowns consultation", durationMin: 30 },
+    { id: "s5", name: "Root canal consultation", durationMin: 45 },
+    { id: "s6", name: "Teeth whitening", durationMin: 60 },
+    { id: "s7", name: "Invisalign consultation", durationMin: 30 },
   ],
   providers: [
     { id: "p1", name: "Dr. Maria Lopez", title: "Dentist" },
@@ -130,8 +158,14 @@ export async function startCall(direction: string, from: string, to: string, pli
       to,
     });
   }
+  const timeInfo = currentClinicTime();
   return {
     ...DEFAULT_DEMO_SESSION,
+    clinic: {
+      ...DEFAULT_DEMO_SESSION.clinic,
+      nowLocal: timeInfo.nowLocal,
+      todayISO: timeInfo.todayISO,
+    },
     isDemoFallback: true,
     callId: plivoCallUuid || `demo_${Date.now()}`,
   };
@@ -162,20 +196,20 @@ export async function tool(name: string, callId: string, args: Record<string, un
       : new Date(Date.now() + 86400_000).toISOString().split("T")[0];
     const partOfDay = (clean.partOfDay as string) || "any";
 
-    const morningSlot = { startAt: `${requestedDate}T10:00:00`, display: "at 10:00 AM", dentist: "Dr. Lopez" };
-    const afternoonSlot = { startAt: `${requestedDate}T14:30:00`, display: "at 2:30 PM", dentist: "Dr. Carter" };
-    const eveningSlot = { startAt: `${requestedDate}T16:00:00`, display: "at 4:00 PM", dentist: "Dr. Lopez" };
+    const morningSlot = { startAt: `${requestedDate}T10:00:00`, when: formatFallbackWhen(requestedDate, "10:00 AM"), provider: "Dr. Maria Lopez" };
+    const afternoonSlot = { startAt: `${requestedDate}T14:30:00`, when: formatFallbackWhen(requestedDate, "2:30 PM"), provider: "Dr. James Carter" };
+    const eveningSlot = { startAt: `${requestedDate}T16:00:00`, when: formatFallbackWhen(requestedDate, "4:00 PM"), provider: "Dr. Maria Lopez" };
 
     let slots = [morningSlot, afternoonSlot];
     if (partOfDay === "morning") {
       slots = [
-        { startAt: `${requestedDate}T09:30:00`, display: "at 9:30 AM", dentist: "Dr. Lopez" },
+        { startAt: `${requestedDate}T09:30:00`, when: formatFallbackWhen(requestedDate, "9:30 AM"), provider: "Dr. Maria Lopez" },
         morningSlot,
       ];
     } else if (partOfDay === "afternoon") {
       slots = [
         afternoonSlot,
-        { startAt: `${requestedDate}T15:30:00`, display: "at 3:30 PM", dentist: "Dr. Carter" },
+        { startAt: `${requestedDate}T15:30:00`, when: formatFallbackWhen(requestedDate, "3:30 PM"), provider: "Dr. James Carter" },
       ];
     } else if (partOfDay === "evening") {
       slots = [eveningSlot];

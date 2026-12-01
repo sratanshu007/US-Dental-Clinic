@@ -58,3 +58,33 @@ test("normalizeUrl preserves explicit http schemes for local/VPS endpoints", asy
   assert.equal(normalizeUrl("127.0.0.1:4010"), "http://127.0.0.1:4010");
   assert.equal(normalizeUrl("api.example.com"), "https://api.example.com");
 });
+
+test("US dental clinic prompts enforce confirmation gate, clinic data, and DEMO_MODE switch", async () => {
+  const { buildPrompt } = await import("../src/prompts");
+  const { DEFAULT_DEMO_SESSION } = await import("../src/apiClient");
+  const { LOOKUP_REASSURE, ERROR_FALLBACK } = await import("../src/tts");
+
+  const prev = process.env.DEMO_MODE;
+  try {
+    process.env.DEMO_MODE = "0";
+    const prodPrompt = buildPrompt(DEFAULT_DEMO_SESSION);
+    assert.match(prodPrompt, /Demo Family Dental/);
+    assert.match(prodPrompt, /Dr\. Maria Lopez/);
+    assert.match(prodPrompt, /Delta Dental/);
+    assert.match(prodPrompt, /Shall I book it\?/);
+    assert.match(prodPrompt, /end_call/);
+
+    process.env.DEMO_MODE = "1";
+    const demo = buildPrompt(DEFAULT_DEMO_SESSION);
+    assert.match(demo, /Listening comes first/);
+    assert.match(demo, /Shall I book it\?/);
+    assert.match(demo, /After every visit, I call the patient/);
+    assert.match(demo, /Demo Family Dental/);
+  } finally {
+    if (prev === undefined) delete process.env.DEMO_MODE;
+    else process.env.DEMO_MODE = prev;
+  }
+
+  assert.equal(LOOKUP_REASSURE, "Yes, I'm here. Just checking that for you.");
+  assert.match(ERROR_FALLBACK, /Sorry, I'm having a little trouble/);
+});

@@ -218,7 +218,9 @@ export interface BookInput {
 /** Book a slot. Serialized per clinic with an advisory lock so two callers can't take the same slot. */
 export async function bookAppointment(input: BookInput): Promise<Appointment> {
   const clinic = await getClinic(input.clinicId);
-  const start = DateTime.fromISO(input.startAt);
+  // If an ISO timestamp lacks an explicit timezone offset (e.g. from fallback slots), interpret it in clinic local time
+  const hasZone = /([zZ]|[+-]\d{2}:?\d{2})$/.test(input.startAt);
+  const start = hasZone ? DateTime.fromISO(input.startAt) : DateTime.fromISO(input.startAt, { zone: clinic.timezone });
   if (!start.isValid) throw badRequest("Invalid startAt");
   const localDate = start.setZone(clinic.timezone).toISODate()!;
 

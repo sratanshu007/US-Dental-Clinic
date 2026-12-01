@@ -186,15 +186,24 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
   switch (name) {
     case "check_availability": {
       const a = z.object({
-        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        date: z.string().optional(),
         partOfDay: z.enum(["morning", "afternoon", "evening", "any"]).optional(),
         serviceId: z.string().optional(),
         providerId: z.string().optional(),
       }).parse(args);
-      let slots = a.date
-        ? await getAvailability({ clinicId: clinic.id, date: a.date, serviceId: a.serviceId, providerId: a.providerId })
-        : await findNextSlots({ clinicId: clinic.id, serviceId: a.serviceId, providerId: a.providerId, partOfDay: a.partOfDay, limit: 4 });
-      if (a.date && a.partOfDay && a.partOfDay !== "any") {
+      const dateStr = a.date && /^\d{4}-\d{2}-\d{2}/.test(a.date) ? a.date.slice(0, 10) : undefined;
+      const validService = a.serviceId
+        ? await db.query.services.findFirst({ where: and(eq(schema.services.id, a.serviceId), eq(schema.services.clinicId, clinic.id), eq(schema.services.active, true)) })
+        : null;
+      const validProvider = a.providerId
+        ? await db.query.providers.findFirst({ where: and(eq(schema.providers.id, a.providerId), eq(schema.providers.clinicId, clinic.id), eq(schema.providers.active, true)) })
+        : null;
+      const serviceId = validService?.id;
+      const providerId = validProvider?.id;
+      let slots = dateStr
+        ? await getAvailability({ clinicId: clinic.id, date: dateStr, serviceId, providerId })
+        : await findNextSlots({ clinicId: clinic.id, serviceId, providerId, partOfDay: a.partOfDay, limit: 4 });
+      if (dateStr && a.partOfDay && a.partOfDay !== "any") {
         slots = slots.filter((s) => {
           const h = DateTime.fromISO(s.startAt).setZone(tz).hour;
           return a.partOfDay === "morning" ? h < 12 : a.partOfDay === "afternoon" ? h >= 12 && h < 17 : h >= 17;
@@ -220,6 +229,12 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         callbackPhone: z.string().optional(),
       }).parse(args);
       const bookPhone = phone ?? normalizeUsPhone(a.callbackPhone);
+      const validService = a.serviceId
+        ? await db.query.services.findFirst({ where: and(eq(schema.services.id, a.serviceId), eq(schema.services.clinicId, clinic.id), eq(schema.services.active, true)) })
+        : null;
+      const validProvider = a.providerId
+        ? await db.query.providers.findFirst({ where: and(eq(schema.providers.id, a.providerId), eq(schema.providers.clinicId, clinic.id), eq(schema.providers.active, true)) })
+        : null;
       // An unverified caller may book, but may not rename an existing patient record on this number.
       const onFile = bookPhone
         ? await db.query.patients.findFirst({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, bookPhone)) })
@@ -234,7 +249,7 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
           clinicId: clinic.id, patientPhone: bookPhone,
           firstName: mayEdit || !onFile?.firstName ? a.firstName : undefined,
           lastName: mayEdit || !onFile?.lastName ? a.lastName : undefined,
-          startAt: a.startAt, serviceId: a.serviceId, providerId: a.providerId, reason: a.reason,
+          startAt: a.startAt, serviceId: validService?.id, providerId: validProvider?.id, reason: a.reason,
           smsConsent: mayEdit || !onFile ? (a.smsConsent ?? true) : (onFile?.smsConsent || a.smsConsent === true),
           // Only when the caller said yes to calls about their visit, including automated calls (TCPA)
           callConsent: a.callConsent === true && mayEdit ? true : undefined,

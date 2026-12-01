@@ -58,9 +58,9 @@ export const config = {
     baseUrl: llmBaseUrl,
     model: llmModel,
     summaryModel,
-    temperature: Number(env("LLM_TEMPERATURE", "0.6")),
-    // Phone replies are short; a low cap also keeps the model fast
-    maxTokens: Number(env("LLM_MAX_TOKENS", "180")),
+    temperature: Number(env("LLM_TEMPERATURE", "0.4")),
+    // Phone replies are short; keeps answers to 1-2 sentences while safely allowing tool call JSON
+    maxTokens: Number(env("LLM_MAX_TOKENS", "120")),
   },
 
   deepgram: {
@@ -69,15 +69,17 @@ export const config = {
     wsUrl: env("DEEPGRAM_WS_URL", "wss://api.deepgram.com/v1/listen"),
     apiUrl: env("DEEPGRAM_API_URL", "https://api.deepgram.com/v1"),
     sttModel: env("DEEPGRAM_STT_MODEL", "nova-3"),
+    sttLanguage: env("DEEPGRAM_STT_LANGUAGE", "en"),
     voice: env("DEEPGRAM_VOICE", "aura-2-thalia-en"),
-    // Silence (ms) that ends the caller's turn
-    endpointingMs: Number(env("ENDPOINTING_MS", "500")),
-    // Extra wait when the caller seems mid-sentence ("my name is...", "um", "and")
-    incompleteWaitMs: Number(env("INCOMPLETE_WAIT_MS", "700")),
-    // If no reply audio has started this long after the caller stopped, say a quick "Mm-hmm." (0 = off)
+    // Silence (ms) that ends the caller's turn — 650 ms avoids cutting callers off mid-thought
+    endpointingMs: Number(env("ENDPOINTING_MS", "650")),
+    // Extra wait when the caller seems mid-sentence ("my name is...", "um", "and") or reading a phone number
+    incompleteWaitMs: Number(env("INCOMPLETE_WAIT_MS", "1000")),
+    // Off by default (0 or >= 60000) so the AI never talks over the caller with unprompted "Mm-hmm"
     thinkingAckMs: Number(env("THINKING_ACK_MS", "0")),
   },
 
+  demoMode: env("DEMO_MODE") === "1" || env("DEMO_MODE").toLowerCase() === "true",
   maxCallSeconds: Number(env("MAX_CALL_SECONDS", "900")),
   logLevel: env("LOG_LEVEL", "info"),
 };

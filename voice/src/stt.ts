@@ -18,6 +18,7 @@ export class DeepgramStt extends EventEmitter<SttEvents> {
   private closed = false;
 
   connect(): void {
+    const utteranceEndMs = Math.max(1000, config.deepgram.endpointingMs + 350);
     const q = new URLSearchParams({
       model: config.deepgram.sttModel,
       encoding: "mulaw",
@@ -25,11 +26,11 @@ export class DeepgramStt extends EventEmitter<SttEvents> {
       channels: "1",
       interim_results: "true",
       endpointing: String(config.deepgram.endpointingMs),
-      utterance_end_ms: "1000",
+      utterance_end_ms: String(utteranceEndMs),
       vad_events: "true",
       smart_format: "true",
       punctuate: "true",
-      language: "multi", // English + Spanish callers
+      language: config.deepgram.sttLanguage, // "en" by default for US callers — avoids background noise hallucinations
       mip_opt_out: "true", // vendor may not use call audio to train models
     });
     const ws = new WebSocket(`${config.deepgram.wsUrl}?${q}`, { headers: { Authorization: `Token ${config.deepgram.apiKey}` } });

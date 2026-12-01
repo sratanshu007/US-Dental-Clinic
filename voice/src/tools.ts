@@ -19,12 +19,14 @@ export const TOOLS = {
       serviceId: str("serviceId from the services list, if known."),
       providerId: str("providerId if the caller asked for a specific dentist."),
     }),
-  book_appointment: def("book_appointment", "Book a dental appointment after the caller agrees on day and time. Only requires Name and Phone number.", {
-    startAt: str("The agreed appointment date and time (e.g. from check_availability)."),
+  book_appointment: def("book_appointment", "Book a dental appointment ONLY after repeating the name, day, and time and receiving a clear yes from the caller. Only requires Name and Phone number.", {
+    startAt: str("Exact startAt value returned by check_availability."),
     firstName: str("Caller's first name."),
     lastName: str("Caller's last name if provided."),
-    callbackPhone: str("Caller's 10-digit phone number for booking confirmation SMS."),
-    reason: str("Reason for visit, e.g. 'cleaning', 'toothache', 'consultation'."),
+    callbackPhone: str("Caller's 10-digit phone number (omit if using the number they are calling from)."),
+    serviceId: str("serviceId from the clinic's services list, if matched."),
+    providerId: str("providerId if the caller chose a specific dentist."),
+    reason: str("Short reason for visit, e.g. 'cleaning', 'tooth pain', 'check-up', 'Invisalign'."),
   }, ["startAt", "firstName"]),
   verify_caller: def("verify_caller",
     "Identity check. Required before you share, confirm, change or cancel any existing appointment. Pass the first name, and the date of birth (YYYY-MM-DD) or last name if the tool asks for it.",

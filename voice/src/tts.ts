@@ -67,12 +67,20 @@ export const FILLERS: Record<string, string[]> = {
 // Said only if the LLM is slow to start answering, like a person going "mm-hmm" while they think
 export const THINKING = ["Mm-hmm.", "Okay.", "Sure.", "Alright."];
 
+// Pre-cached phrases for mid-lookup caller reassurance and graceful error recovery
+export const LOOKUP_REASSURE = "Yes, I'm here. Just checking that for you.";
+export const ERROR_FALLBACK = "Sorry, I'm having a little trouble on my end. Could you say that one more time?";
+export const CLARIFY_CUTOFF = "Sorry, go ahead?";
+
 /** Warm the cache at start-up so the first caller of the day doesn't wait either. */
 export function warmFillers(): void {
   if (!config.deepgram.apiKey) return;
   const all = new Set([
     ...Object.values(FILLERS).flat(),
     ...THINKING,
+    LOOKUP_REASSURE,
+    ERROR_FALLBACK,
+    CLARIFY_CUTOFF,
     "Thank you for calling Demo Family Dental! This call's recorded for monitoring purposes, and I'm the clinic's AI assistant. How can I help you today?",
   ]);
   for (const t of all) cachedAudio(t).catch(() => {});

@@ -21,7 +21,7 @@ import * as plivo from "./plivo";
 import { buildPrompt, openingLine } from "./prompts";
 import { DeepgramStt } from "./stt";
 import { API_TOOLS, toolsFor, type ToolName } from "./tools";
-import { cachedAudio, FILLERS, speak, THINKING, TtsStream } from "./tts";
+import { cachedAudio, ERROR_FALLBACK, FILLERS, LOOKUP_REASSURE, speak, THINKING, TtsStream } from "./tts";
 
 export interface CallInfo {
   direction: "INBOUND" | "OUTBOUND";
@@ -37,11 +37,19 @@ export const TRANSFER_TARGETS = new Map<string, { number: string; callerId?: str
 
 const MAX_TOOL_ROUNDS = 6;
 const words = (s: string) => s.split(/\s+/).filter(Boolean).length;
+const normalizeSpeech = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, " ").trim();
 
 // "Listening noises" — not a real interruption while the AI is talking
 const BACKCHANNEL = /^(ok(ay)?|k|yeah|yep|yes|uh[- ]?huh|mm[- ]?hmm|mhm|hmm|right|sure|alright|all right|got it|cool|great|i see|oh|ah|aha)[.!,]?$/i;
-// Sounds like they're not done yet
-const INCOMPLETE = /(\b(and|but|so|or|because|um+|uh+|er+|like|my name is|it's|it is|i'm|i am|i want|i'd like|i need|the|a|to|for|at|on|with|is)|,)\s*$/i;
+// Sounds like they're not done yet (conjunctions, hesitations, phone prefixes)
+const INCOMPLETE = /(\b(and|but|so|or|because|um+|uh+|uhh+|er+|like|my name is|my number is|phone number is|number is|call me at|it's|it is|i'm|i am|i want|i'd like|i need|can i|could i|what about|how about|tomorrow at|today at|around|between|the|a|to|for|at|on|with|is)|,)\s*$/i;
+
+function looksIncomplete(buf: string): boolean {
+  if (INCOMPLETE.test(buf)) return true;
+  // Caller paused while reading a 10-digit US phone number (e.g. "210 555...")
+  const digits = buf.replace(/\D/g, "");
+  return digits.length >= 2 && digits.length < 10 && /\d/.test(buf.slice(-4));
+}
 
 function formatHumanWhen(raw: string): string {
   if (!raw) return "your scheduled time";
@@ -92,6 +100,11 @@ export class CallSession {
   private isGreetingPlaying = false;
   private bookingCompleted = false;
   private sessionPromise: Promise<Session> | null = null;
+  private lookupInFlight = false;
+  private lookupReassured = false;
+  private queuedDuringLookup: string[] = [];
+  private recentAiTexts: string[] = [];
+  private lastSpokeAt = 0;
 
   constructor(private ws: WebSocket, private streamId: string, private callUuid: string, private info: CallInfo) {}
 
@@ -139,7 +152,17 @@ export class CallSession {
     this.stt.on("interim", (text) => {
       if (this.endRequested || this.finished) return; // call is ending, ignore input
       this.cancelPendingCommit(); // still talking
-      if (this.isAiTalking() && !this.isGreetingPlaying && words(text) >= 2 && !BACKCHANNEL.test(text.trim())) this.interrupt();
+      if (this.lookupInFlight) {
+        // Never abort an active tool lookup when the caller speaks ("Hello?"); just silence any filler audio
+        if (this.speaking && words(text) >= 2 && !BACKCHANNEL.test(text.trim())) {
+          this.tts.clear();
+          this.clearAudio();
+        }
+        return;
+      }
+      if (this.isAiTalking() && !this.isGreetingPlaying && words(text) >= 2 && !BACKCHANNEL.test(text.trim())) {
+        if (!this.isLikelyEcho(text)) this.interrupt();
+      }
     });
     this.stt.on("final", (text, speechFinal) => {
       // Once end_call is requested, ignore ALL further caller input — call is ending
@@ -147,6 +170,26 @@ export class CallSession {
       if (text) {
         this.cancelPendingCommit();
         const t = text.trim();
+        if (this.isLikelyEcho(t)) {
+          log.debug("dropped acoustic echo", { text: t, callId: this.session?.callId });
+          return;
+        }
+        if (this.lookupInFlight) {
+          if (BACKCHANNEL.test(t)) return;
+          this.queuedDuringLookup.push(t);
+          if (this.speaking) {
+            this.tts.clear();
+            this.clearAudio();
+          }
+          if (!this.lookupReassured) {
+            this.lookupReassured = true;
+            this.recordAiText(LOOKUP_REASSURE);
+            cachedAudio(LOOKUP_REASSURE)
+              .then((a) => { if (!this.finished && !this.endRequested && this.lookupInFlight) this.playAudio(a); })
+              .catch(() => {});
+          }
+          return;
+        }
         if (this.isAiTalking() && !this.userBuf && BACKCHANNEL.test(t)) return; // "okay" while AI talks: just listening
         if (this.isGreetingPlaying) {
           // While opening greeting is playing, ignore minor line noise/echo.
@@ -163,10 +206,10 @@ export class CallSession {
           this.userBuf = `${this.userBuf} ${t}`.trim();
         }
       }
-      if (speechFinal && !this.isGreetingPlaying) this.scheduleCommit();
+      if (speechFinal && !this.isGreetingPlaying && !this.lookupInFlight) this.scheduleCommit();
     });
     this.stt.on("utteranceEnd", () => {
-      if (!this.isGreetingPlaying && !this.endRequested) this.commitUserTurn();
+      if (!this.isGreetingPlaying && !this.endRequested && !this.lookupInFlight) this.commitUserTurn();
     });
     this.stt.on("error", (e) => {
       if (!this.finished) log.warn("stt error", { err: e.message, callId: this.session.callId });
@@ -180,6 +223,7 @@ export class CallSession {
     // Greet immediately from cached audio — no LLM round trip for the first words
     const opening = openingLine(this.session);
     this.messages.push({ role: "assistant", content: opening });
+    this.recordAiText(opening);
     try {
       this.isGreetingPlaying = true;
       this.playAudio(await cachedAudio(opening));
@@ -214,14 +258,30 @@ export class CallSession {
     if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(obj));
   }
 
+  private recordAiText(text: string) {
+    const norm = normalizeSpeech(text);
+    if (!norm) return;
+    this.recentAiTexts.push(norm);
+    if (this.recentAiTexts.length > 4) this.recentAiTexts.shift();
+  }
+
+  private isLikelyEcho(text: string): boolean {
+    if (!this.speaking && Date.now() - this.lastSpokeAt > 800) return false;
+    const norm = normalizeSpeech(text);
+    if (words(norm) < 4) return false;
+    return this.recentAiTexts.some((ai) => ai.includes(norm) || (norm.length >= 18 && norm.includes(ai)));
+  }
+
   private playAudio(chunk: Buffer) {
     if (!chunk.length) return;
+    if (this.thinkTimer) { clearTimeout(this.thinkTimer); this.thinkTimer = null; }
     if (!this.firstAudioLogged && this.turnEndedAt) {
       this.firstAudioLogged = true;
       const ms = Date.now() - this.turnEndedAt;
       this.latencies.push(ms);
       log.info("reply latency", { ms, callId: this.session?.callId });
     }
+    this.lastSpokeAt = Date.now();
     this.bytesQueued += chunk.length;
     this.speaking = true;
     this.sendPlivo({ event: "playAudio", media: { contentType: "audio/x-mulaw", sampleRate: 8000, payload: chunk.toString("base64") } });
@@ -231,6 +291,7 @@ export class CallSession {
     this.sendPlivo({ event: "clearAudio", streamId: this.streamId });
     this.speaking = false;
     this.bytesQueued = 0;
+    this.lastSpokeAt = Date.now();
     if (this.pendingCheckpoint) { clearTimeout(this.pendingCheckpoint.timer); this.pendingCheckpoint.resolve(); }
   }
 
@@ -245,6 +306,7 @@ export class CallSession {
         clearTimeout(timer);
         this.speaking = false;
         this.bytesQueued = 0;
+        this.lastSpokeAt = Date.now();
         resolve();
       };
       const timer = setTimeout(done, estimateMs);
@@ -267,7 +329,7 @@ export class CallSession {
   private scheduleCommit() {
     this.cancelPendingCommit();
     if (!this.userBuf) return;
-    if (INCOMPLETE.test(this.userBuf)) {
+    if (looksIncomplete(this.userBuf)) {
       this.commitTimer = setTimeout(() => this.commitUserTurn(), config.deepgram.incompleteWaitMs);
     } else {
       this.commitUserTurn();
@@ -277,7 +339,7 @@ export class CallSession {
   private commitUserTurn() {
     this.cancelPendingCommit();
     const text = this.userBuf.trim();
-    if (!text || this.finished || this.transferring || this.endRequested || this.isGreetingPlaying) return;
+    if (!text || this.finished || this.transferring || this.endRequested || this.isGreetingPlaying || this.lookupInFlight) return;
     this.userBuf = "";
     if (/^[.,?!;:\s]+$/.test(text)) return;
     log.info("caller turn", { text, callId: this.session?.callId });
@@ -290,7 +352,8 @@ export class CallSession {
 
   /** Barge-in: stop generating and clear what Plivo hasn't played yet. */
   private interrupt() {
-    if (this.endRequested || this.transferring) return; // let the goodbye / transfer line finish
+    if (this.endRequested || this.transferring || this.lookupInFlight) return; // never cancel goodbye, transfer, or active tool lookup
+    if (this.thinkTimer) { clearTimeout(this.thinkTimer); this.thinkTimer = null; }
     if (!this.abort && !this.speaking) return;
     this.abort?.abort();
     this.abort = null;
@@ -304,25 +367,38 @@ export class CallSession {
     if (this.endRequested || this.finished || this.transferring) return;
     const ctrl = new AbortController();
     this.abort = ctrl;
-    // A slow LLM shouldn't mean silence: after a beat, a short "Mm-hmm." like a person thinking
-    if (this.thinkTimer) clearTimeout(this.thinkTimer);
-    if (config.deepgram.thinkingAckMs > 0 && this.turnEndedAt) {
+    // A slow LLM shouldn't mean silence: after a beat, a short "Mm-hmm." like a person thinking (0 or >= 60s = off)
+    if (this.thinkTimer) { clearTimeout(this.thinkTimer); this.thinkTimer = null; }
+    if (config.deepgram.thinkingAckMs > 0 && config.deepgram.thinkingAckMs < 60_000 && this.turnEndedAt) {
       this.thinkTimer = setTimeout(() => {
-        if (this.firstAudioLogged || ctrl.signal.aborted || this.finished) return;
+        if (this.firstAudioLogged || ctrl.signal.aborted || this.finished || this.lookupInFlight) return;
         const text = THINKING[this.thinkTurn++ % THINKING.length];
         cachedAudio(text).then((a) => { if (!this.firstAudioLogged && !ctrl.signal.aborted) this.playAudio(a); }).catch(() => {});
       }, config.deepgram.thinkingAckMs);
     }
     const run = this.generate(ctrl.signal)
-      .catch((e) => {
-        if (!ctrl.signal.aborted) {
+      .catch(async (e) => {
+        if (!ctrl.signal.aborted && !this.finished && !this.endRequested) {
           log.error("response failed", { err: (e as Error).message, callId: this.session?.callId });
           try {
-            this.queueSpeech("Yes, I'm here. How can I help you with your dental appointment or questions today?", ctrl.signal, []);
+            this.recordAiText(ERROR_FALLBACK);
+            const audio = await cachedAudio(ERROR_FALLBACK);
+            if (!ctrl.signal.aborted && !this.finished) {
+              this.playAudio(audio);
+              this.messages.push({ role: "assistant", content: ERROR_FALLBACK });
+              return;
+            }
+          } catch { /* fall back to queueSpeech */ }
+          try {
+            if (!ctrl.signal.aborted && !this.finished) {
+              this.queueSpeech(ERROR_FALLBACK, ctrl.signal, []);
+              this.messages.push({ role: "assistant", content: ERROR_FALLBACK });
+            }
           } catch { /* best effort */ }
         }
       })
       .finally(() => {
+        if (this.thinkTimer) { clearTimeout(this.thinkTimer); this.thinkTimer = null; }
         if (this.responding === run) this.responding = null;
         if (this.abort === ctrl) this.abort = null;
       });
@@ -332,6 +408,7 @@ export class CallSession {
   /** Speak one sentence: streaming socket when available, HTTPS otherwise. Sentences play in order. */
   private queueSpeech(sentence: string, signal: AbortSignal, spoken: string[]) {
     spoken.push(sentence);
+    this.recordAiText(sentence);
     if (!this.tts.unavailable) {
       // The socket keeps order itself; send right away so synthesis overlaps generation
       const p = this.tts.say(sentence);
@@ -356,9 +433,10 @@ export class CallSession {
     const list = FILLERS[tool] ?? FILLERS.default;
     const text = list[this.fillerTurn++ % list.length];
     try {
+      this.recordAiText(text);
       const audio = await cachedAudio(text);
       await this.ttsChain; // after anything already queued
-      if (signal.aborted) return;
+      if (signal.aborted || this.queuedDuringLookup.length > 0) return;
       this.playAudio(audio);
       this.messages.push({ role: "assistant", content: text });
     } catch { /* not worth failing the turn */ }
@@ -390,64 +468,96 @@ export class CallSession {
 
       const replyText = fullText || spoken.join(" ");
       if (replyText) log.info("assistant reply", { reply: replyText, callId: this.session?.callId });
-      this.messages.push({ role: "assistant", content: fullText || null, ...(calls.length ? { tool_calls: calls } : {}) });
 
-      // If booking was completed during this call or the reply contains a goodbye/closing, end the call automatically
-      const isGoodbye = /(thank you for calling|thanks for calling|take care.*bye|have a (great|wonderful|good|nice) day|goodbye|bye[!.]?$)/i.test(replyText);
-      if (this.bookingCompleted || isGoodbye) {
-        log.info("auto-ending call after booking or goodbye", { bookingCompleted: this.bookingCompleted, isGoodbye, callId: this.session?.callId });
-        this.endRequested = true;
+      // No tool calls -> push final assistant text cleanly and check closing/post-booking hangup
+      if (!calls.length) {
+        if (replyText) this.messages.push({ role: "assistant", content: replyText });
+        const isClosingGoodbye = /\b(goodbye|bye[- ]?bye|bye[!.]?$|have a (great|wonderful|good|nice) (day|evening|weekend)|take care[!.]?$)\b/i.test(replyText);
+        if (this.bookingCompleted || isClosingGoodbye) {
+          log.info("auto-ending call after booking or goodbye", { bookingCompleted: this.bookingCompleted, isClosingGoodbye, callId: this.session?.callId });
+          this.endRequested = true;
+        }
+        break;
       }
 
-      if (!calls.length) break;
+      // Hold off barge-in aborts while tool lookups execute so OpenAI tool_calls history is NEVER corrupted
+      const hasApiLookup = calls.some((c) => API_TOOLS.has(c.function.name as ToolName) || c.function.name === "transfer_to_staff");
+      if (hasApiLookup) {
+        this.lookupInFlight = true;
+        this.lookupReassured = false;
+      }
 
-      // Dead air while we look something up feels robotic: say a quick bridge if the AI didn't already.
-      const lookup = calls.find((c) => API_TOOLS.has(c.function.name as ToolName) && c.function.name !== "opt_out_calls");
-      const fillerDone = lookup && !spoken.length ? this.filler(lookup.function.name, signal) : Promise.resolve();
+      try {
+        // Dead air while we look something up feels robotic: say a quick bridge if the AI didn't already.
+        const lookup = calls.find((c) => API_TOOLS.has(c.function.name as ToolName) && c.function.name !== "opt_out_calls");
+        const fillerDone = lookup && !spoken.length ? this.filler(lookup.function.name, signal) : Promise.resolve();
 
-      let runAgain = false;
-      const results = await Promise.all(calls.map(async (c) => {
-        const name = c.function.name as ToolName;
-        let args: Record<string, unknown> = {};
-        try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { /* bad JSON from model */ }
-        let result: Record<string, unknown>;
-        if (API_TOOLS.has(name)) {
-          if (name === "book_appointment" && this.session.isDemoFallback) {
-            await this.ensureRealSession();
-          }
-          result = await api.tool(name, this.session.callId, args);
-          log.info("tool", { name, ok: result.ok !== false, persisted: !result._fallback, callId: this.session.callId });
-          runAgain = true;
-          if (name === "book_appointment" && result.ok !== false) {
-            this.bookingCompleted = true;
-            if (result.smsSent !== true) {
-              this.sendBookingSms(args, result);
+        let runAgain = false;
+        let endToolCalled = false;
+        let bookedNow = false;
+        const results = await Promise.all(calls.map(async (c) => {
+          const name = c.function.name as ToolName;
+          let args: Record<string, unknown> = {};
+          try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { /* bad JSON from model */ }
+          let result: Record<string, unknown>;
+          if (API_TOOLS.has(name)) {
+            if (name === "book_appointment" && this.session.isDemoFallback) {
+              await this.ensureRealSession();
             }
-          }
-        } else if (name === "end_call") {
-          this.endRequested = true;
-          result = { ok: true };
-        } else if (name === "transfer_to_staff") {
-          const r = await api.tool("transfer_requested", this.session.callId, args);
-          if (r.transferNumber) {
-            this.transferring = true;
-            result = { ok: true, message: "Tell the caller you're connecting them now, in one short sentence. Say nothing else." };
-            void this.transferAfterSpeech(String(r.transferNumber));
+            result = await api.tool(name, this.session.callId, args);
+            log.info("tool", { name, ok: result.ok !== false, persisted: !result._fallback, callId: this.session.callId });
+            runAgain = true;
+            if (name === "book_appointment" && result.ok !== false) {
+              this.bookingCompleted = true;
+              bookedNow = true;
+              if (result.smsSent !== true) {
+                this.sendBookingSms(args, result);
+              }
+            }
+          } else if (name === "end_call") {
+            endToolCalled = true;
+            result = { ok: true };
+          } else if (name === "transfer_to_staff") {
+            const r = await api.tool("transfer_requested", this.session.callId, args);
+            if (r.transferNumber) {
+              this.transferring = true;
+              result = { ok: true, message: "Tell the caller you're connecting them now, in one short sentence. Say nothing else." };
+              void this.transferAfterSpeech(String(r.transferNumber));
+            } else {
+              result = { ok: false, error: "Transfer not available. Use save_inquiry for a callback." };
+            }
+            runAgain = true;
           } else {
-            result = { ok: false, error: "Transfer not available. Use save_inquiry for a callback." };
+            result = { ok: false, error: `Unknown tool ${name}` };
+            runAgain = true;
           }
-          runAgain = true;
-        } else {
-          result = { ok: false, error: `Unknown tool ${name}` };
-          runAgain = true;
+          return { role: "tool" as const, tool_call_id: c.id, content: JSON.stringify(result) };
+        }));
+        await fillerDone;
+        if (this.finished) return;
+
+        // Always push assistant (tool_calls) AND tool results atomically so history is never left unpaired
+        this.messages.push({ role: "assistant", content: fullText || null, tool_calls: calls });
+        this.messages.push(...results);
+
+        // If the AI invoked both book_appointment and end_call before verbally confirming, speak confirmation first
+        if (endToolCalled && !(bookedNow && !replyText)) {
+          this.endRequested = true;
         }
-        return { role: "tool" as const, tool_call_id: c.id, content: JSON.stringify(result) };
-      }));
-      await fillerDone;
-      if (signal.aborted) return;
-      this.messages.push(...results);
-      if (this.endRequested) break;
-      if (!runAgain) break;
+
+        // Append any words caller spoke during lookup so the AI answers both the tool result and the caller
+        if (this.queuedDuringLookup.length > 0 && !this.endRequested) {
+          const callerSaid = this.queuedDuringLookup.splice(0).join(" ").trim();
+          if (callerSaid) {
+            this.messages.push({ role: "user", content: callerSaid });
+          }
+        }
+
+        if (this.endRequested || !runAgain) break;
+      } finally {
+        this.lookupInFlight = false;
+        this.lookupReassured = false;
+      }
     }
     await this.ttsChain;
     if (this.endRequested && !signal.aborted) {
