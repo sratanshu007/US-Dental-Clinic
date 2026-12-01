@@ -17,7 +17,14 @@ export const pool = new Pool({
   max: Number(process.env.DB_POOL_MAX ?? 20),
   // Fail fast instead of hanging a phone call if the pool is ever exhausted
   connectionTimeoutMillis: 10_000,
-  idleTimeoutMillis: 30_000,
+  idleTimeoutMillis: 20_000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10_000,
+});
+
+// Prevent idle Neon/PostgreSQL socket drops (e.g. read ETIMEDOUT) from triggering uncaughtException
+pool.on("error", (err) => {
+  console.error("[db:pool] Idle PostgreSQL client error (pool will reconnect):", err.message);
 });
 
 export const db = drizzle(pool, { schema });
@@ -409,6 +416,12 @@ function findDrizzleDir(): string | null {
 // Main auto-migration and schema synchronization runner
 export async function runAutoMigrations(): Promise<void> {
   const client = await pool.connect();
+  let clientErrored = false;
+  const onClientError = (err: Error) => {
+    clientErrored = true;
+    console.error("[db:migrate] Active PostgreSQL client error:", err.message);
+  };
+  client.on("error", onClientError);
   try {
     console.log("[db:migrate] Starting safe database schema synchronization & verification...");
 
@@ -451,7 +464,8 @@ export async function runAutoMigrations(): Promise<void> {
     console.error("[db:migrate] Migration synchronization failed:", err.message);
     throw err;
   } finally {
-    client.release();
+    client.off("error", onClientError);
+    client.release(clientErrored);
   }
 }
 
