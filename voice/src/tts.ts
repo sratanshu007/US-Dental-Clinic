@@ -101,7 +101,8 @@ export class TtsStream extends EventEmitter<TtsEvents> {
   private clearTimer: NodeJS.Timeout | undefined;
 
   connect(): void {
-    const ws = new WebSocket(`${config.deepgram.wsUrl.replace(/\/listen$/, "/speak")}?${query()}`, {
+    const baseTtsWs = config.deepgram.ttsWsUrl || config.deepgram.wsUrl.replace(/\/listen$/, "/speak");
+    const ws = new WebSocket(`${baseTtsWs}?${query()}`, {
       headers: { Authorization: `Token ${config.deepgram.apiKey}` },
     });
     this.ws = ws;
@@ -165,13 +166,13 @@ export class TtsStream extends EventEmitter<TtsEvents> {
       this.waiters.push(done);
       this.send({ type: "Speak", text });
       this.send({ type: "Flush" });
-      // Never hang a call on a lost reply
+      // Recover quickly via HTTPS TTS if a streaming socket stalls instead of leaving dead air
       const timer = setTimeout(() => {
         const idx = this.waiters.indexOf(done);
         if (idx >= 0) this.waiters.splice(idx, 1);
         if (this.waiters.length === 0) this.hasActiveSpeak = false;
         done("failed");
-      }, 15_000);
+      }, 4_000);
       timer.unref();
     });
   }

@@ -121,3 +121,36 @@ test("TtsStream.clear() is a safe no-op when idle so subsequent audio is not dro
   stream.clear();
   assert.equal((stream as any).clearing, false);
 });
+
+test("speakerphone echo guard, question-reply backchannel handling, and preloaded slot matching", async () => {
+  const { isEchoMatch, shouldIgnoreBackchannel, matchPreloadedSlots } = await import("../src/call");
+  const { DEFAULT_DEMO_SESSION } = await import("../src/apiClient");
+
+  const recent = ["let me check whats open for cleaning services just a moment please"];
+  assert.equal(isEchoMatch("Just a moment please.", recent, true), true, "speakerphone echo of filler must be dropped");
+  assert.equal(isEchoMatch("Tomorrow at 10 AM", ["i have tomorrow at 10 am or 2 pm"], true), false, "short caller time choice must NOT be dropped");
+
+  assert.equal(
+    shouldIgnoreBackchannel("Yes.", {
+      hasUserBuf: false,
+      isAiTalking: true,
+      isLlmGenerating: false,
+      lastAiReply: "So that's John for tomorrow at 9:30 AM. Shall I book it?",
+    }),
+    false,
+    "single-word confirmation after a question must NOT be dropped",
+  );
+  assert.equal(
+    shouldIgnoreBackchannel("okay", {
+      hasUserBuf: false,
+      isAiTalking: true,
+      isLlmGenerating: true,
+      lastAiReply: "Thank you for calling Demo Family Dental.",
+    }),
+    true,
+    "listening okay while AI is actively streaming is ignored",
+  );
+
+  const matched = matchPreloadedSlots(DEFAULT_DEMO_SESSION.upcomingSlots, { partOfDay: "morning" }, "America/Chicago");
+  assert.ok(matched && matched.length >= 1, "check_availability resolves instantly from preloaded slots");
+});

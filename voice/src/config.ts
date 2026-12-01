@@ -67,6 +67,7 @@ export const config = {
     apiKey: env("DEEPGRAM_API_KEY"),
     // Overridable for tests / regional endpoints
     wsUrl: env("DEEPGRAM_WS_URL", "wss://api.deepgram.com/v1/listen"),
+    ttsWsUrl: env("DEEPGRAM_TTS_WS_URL"),
     apiUrl: env("DEEPGRAM_API_URL", "https://api.deepgram.com/v1"),
     sttModel: env("DEEPGRAM_STT_MODEL", "nova-3"),
     sttLanguage: env("DEEPGRAM_STT_LANGUAGE", "en"),

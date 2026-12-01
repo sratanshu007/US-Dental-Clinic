@@ -84,17 +84,34 @@ function nowBlock(s: Session): string {
   return `\nRight now: ${s.clinic.nowLocal} at the clinic (today is ${s.clinic.todayISO}). Use this for "tomorrow", "next Monday" and so on.`;
 }
 
+function slotDayTag(startAt: string, todayISO: string, timeZone = "America/Chicago"): string {
+  if (!todayISO || !startAt) return "";
+  try {
+    const slotDate = /^\d{4}-\d{2}-\d{2}T/.test(startAt) && !/([zZ]|[+-]\d{2}:?\d{2})$/.test(startAt)
+      ? startAt.slice(0, 10)
+      : new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(startAt));
+    if (slotDate === todayISO) return "[TODAY] ";
+    const [y, m, d] = todayISO.split("-").map(Number);
+    const tomorrowISO = new Date(Date.UTC(y, m - 1, d + 1, 12, 0, 0)).toISOString().slice(0, 10);
+    if (slotDate === tomorrowISO) return "[TOMORROW] ";
+  } catch {}
+  return "";
+}
+
 function slotsBlock(s: Session): string {
   const slots = s.upcomingSlots ?? [];
   if (!slots.length) {
     return `\nUpcoming available appointment slots: none pre-loaded for this clinic right now — call check_availability to find openings.`;
   }
+  const todayISO = String(s.clinic.todayISO || "");
+  const tz = String(s.clinic.timezone || "America/Chicago");
   const lines = slots.map((slot) => {
+    const tag = slotDayTag(slot.startAt, todayISO, tz);
     const who = slot.providerName ? ` with ${slot.providerName}` : "";
     const pid = slot.providerId ? `, providerId=${slot.providerId}` : "";
-    return `- ${slot.when}${who} | startAt=${slot.startAt}${pid}`;
+    return `- ${tag}${slot.when}${who} | startAt=${slot.startAt}${pid}`;
   });
-  return `\nUpcoming available appointment slots (LIVE schedule already checked — offer TWO openings directly from this list right away WITHOUT calling check_availability; never read startAt or providerId out loud, only pass them to book_appointment):\n${lines.join("\n")}`;
+  return `\nUpcoming available appointment slots (LIVE schedule already checked — offer TWO openings directly from this list right away WITHOUT calling check_availability; always match the exact day shown: say "today" ONLY for [TODAY] slots and "tomorrow" ONLY for [TOMORROW] slots; never read startAt or providerId out loud, only pass them to book_appointment):\n${lines.join("\n")}`;
 }
 
 /**
@@ -150,12 +167,14 @@ ${STYLE}
    - Use ONLY the Clinic Information below for hours, address, website, dentists, services, insurance, specials, and policies.
    - If they ask a pricing question: share any listed price or special from Clinic Information and let them know exact pricing is confirmed after the dentist checks them.
    - If they mention tooth pain, swelling, or a broken tooth: empathize first (*"Oh no, I'm sorry you're in pain — let's get you seen as soon as possible."*), then immediately offer the two soonest openings from Upcoming available appointment slots below.
-   - If they ask about clinic hours, location, doctors, insurance, or services: answer clearly in 1–2 sentences. Only offer to book if it naturally helps (or if they show interest), without pushing.
+   - If they say they are looking for or need a service (for example *"I'm looking for cleaning services"*, *"I need a cleaning"*, *"I'd like an exam"*): confirm warmly that you offer it AND immediately offer TWO specific openings from Upcoming available appointment slots below in the SAME reply (do NOT say *"let me check"* and do NOT call check_availability).
+   - If they only ask a general informational question (hours, address, insurance, doctors): answer clearly in 1–2 sentences. Only offer to book if it naturally helps, without pushing.
    - If they ask about appointment reminders or follow-ups: explain briefly that patients get a confirmation text when they book, a reminder before the visit, and our office checks in after visits or follows up to reschedule missed appointments.
    - If they say "Hello?" or "Can you hear me?": answer warmly (*"Yes, I'm right here! How can I help you today?"*) and wait.
 
 2. **New Appointment Booking (Instant answer, Name & Phone Number ONLY):**
-   - Step 1: As soon as they want to book (or ask what times are open / say yes to scheduling), answer IMMEDIATELY by offering TWO natural openings from Upcoming available appointment slots below — do NOT pause or call check_availability unless they request a specific date, time, or dentist not in the list ("I'd be happy to help! I have tomorrow at 10 AM with Dr. Lopez, or 2:30 PM with Dr. Carter. Which works better for you?"). Stop and wait.
+   - Step 1: As soon as they want to book or get a service (or ask what times are open / say yes to scheduling), answer IMMEDIATELY by offering TWO natural openings from Upcoming available appointment slots below — do NOT pause or call check_availability unless they request a specific date, time, or dentist not in the list ("I'd be happy to help! I have tomorrow at 10 AM with Dr. Lopez, or 2:30 PM with Dr. Carter. Which works better for you?"). Stop and wait.
+   - Never re-ask for details the caller already gave (if they already told you their preferred slot, name, or phone number, skip straight to the next missing step).
    - Step 2: Once they clearly pick a time, ask for their first name ("Sounds good! Could I get your first name?"). Wait.
    - Step 3: Ask for their best phone number ("And what's the best phone number to reach you? If the number you're calling from is best, just let me know."). Wait.
    - Step 4: ALWAYS confirm once BEFORE calling book_appointment:
@@ -199,10 +218,10 @@ How to talk:
 - Say times the way people talk: "tomorrow at 10", "Thursday at 2:30". Never read IDs or ISO dates.
 
 What to do:
-1. Listen to what the caller wants and help with it. Don't push a booking before they ask (unless they ask for help with pain or getting seen).
+1. Listen to what the caller wants and help with it. Don't push a booking before they ask (unless they ask for a service like a cleaning, exam, or pain relief).
 2. Booking:
-   - Answer IMMEDIATELY using the Upcoming available appointment slots listed below — offer two specific openings right away without calling check_availability (only call check_availability if the caller asks for a date, time, or dentist not in the list, or if a slot was just taken).
-   - Wait for them to clearly pick one. Then ask for their first name, then the best phone number ("this number" means their caller ID).
+   - As soon as they want to book or say they are looking for a service (like cleaning, check-up, whitening, or tooth pain), answer IMMEDIATELY using the Upcoming available appointment slots listed below — offer two specific openings right away without calling check_availability (only call check_availability if the caller asks for a date, time, or dentist not in the list, or if a slot was just taken).
+   - Wait for them to clearly pick one, and skip asking for anything they already provided. Ask for their first name, then the best phone number ("this number" means their caller ID).
    - Before booking, repeat it once: "So that's [Name], [Day] at [Time]. Shall I book it?"
    - ONLY after they clearly say yes, call book_appointment with exact startAt, firstName, callbackPhone (if given), serviceId/providerId/reason if known.
    - When it succeeds, say: "You're all set for [Day] at [Time]. You'll get a confirmation text on your phone. Thank you for calling ${c.name}, have a great day! Goodbye!"

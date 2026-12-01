@@ -13,7 +13,7 @@
 import crypto from "node:crypto";
 import WebSocket from "ws";
 import * as api from "./apiClient";
-import type { Session } from "./apiClient";
+import type { Session, UpcomingSlot } from "./apiClient";
 import { config } from "./config";
 import { chatStream, type Message, SentenceSplitter, summarize, type ToolCall } from "./llm";
 import { log } from "./log";
@@ -41,10 +41,70 @@ const normalizeSpeech = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, "
 
 // "Listening noises" — not a real interruption while the AI is talking
 const BACKCHANNEL = /^(ok(ay)?|k|yeah|yep|yes|uh[- ]?huh|mm[- ]?hmm|mhm|hmm|right|sure|alright|all right|got it|cool|great|i see|oh|ah|aha)[.!,]?$/i;
+const PASSIVE_BACKCHANNEL = /^(uh[- ]?huh|mm[- ]?hmm|mhm|hmm)[.!,]?$/i;
 // Pure line check-ins while a lookup is finishing
 const CHECK_IN = /^(hello|hi|hey|are you there|you there|still there|can you hear me|hello there)[?.!,\s]*$/i;
 // Sounds like they're not done yet (conjunctions, hesitations, phone prefixes)
 const INCOMPLETE = /(\b(and|but|so|or|because|um+|uh+|uhh+|er+|like|my name is|my number is|phone number is|number is|call me at|it's|it is|i'm|i am|i want|i'd like|i need|can i|could i|what about|how about|tomorrow at|today at|around|between|the|a|to|for|at|on|with|is)|,)\s*$/i;
+
+export function isEchoMatch(text: string, recentAiTexts: string[], isSpeakingOrRecent: boolean): boolean {
+  if (!isSpeakingOrRecent) return false;
+  const norm = normalizeSpeech(text);
+  if (words(norm) < 2 || norm.length < 10) return false;
+  // Never drop short real caller replies (slot picks, times, confirmations, numbers)
+  if (
+    norm.length < 24 &&
+    /\b(am|pm|monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|morning|afternoon|evening|yes|yeah|yep|sure|okay|book|name|number|\d+)\b/i.test(norm)
+  ) {
+    return false;
+  }
+  return recentAiTexts.some((ai) => ai.includes(norm) || (norm.length >= 18 && norm.includes(ai)));
+}
+
+export function shouldIgnoreBackchannel(
+  text: string,
+  state: { hasUserBuf: boolean; isAiTalking: boolean; isLlmGenerating: boolean; lastAiReply: string },
+): boolean {
+  if (state.hasUserBuf || !state.isAiTalking) return false;
+  const t = text.trim();
+  if (!BACKCHANNEL.test(t)) return false;
+  if (PASSIVE_BACKCHANNEL.test(t)) return true;
+  // Only drop "yes"/"sure"/"okay" while the LLM is mid-generation or the AI didn't just ask a question
+  return state.isLlmGenerating || !/\?\s*$/.test(state.lastAiReply);
+}
+
+function slotLocalDate(startAt: string, timeZone: string): string {
+  if (/^\d{4}-\d{2}-\d{2}T/.test(startAt) && !/([zZ]|[+-]\d{2}:?\d{2})$/.test(startAt)) {
+    return startAt.slice(0, 10);
+  }
+  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(startAt));
+}
+
+export function matchPreloadedSlots(
+  upcomingSlots: UpcomingSlot[] | undefined,
+  args: Record<string, unknown>,
+  timeZone = "America/Chicago",
+): Array<Record<string, unknown>> | null {
+  if (!upcomingSlots?.length) return null;
+  const dateArg = typeof args.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(args.date) ? args.date.slice(0, 10) : null;
+  const partOfDay = typeof args.partOfDay === "string" && args.partOfDay !== "any" ? args.partOfDay : null;
+  const providerId = typeof args.providerId === "string" && args.providerId ? args.providerId : null;
+
+  const matched = upcomingSlots.filter((s) => {
+    if (dateArg && slotLocalDate(s.startAt, timeZone) !== dateArg) return false;
+    if (partOfDay && s.partOfDay && s.partOfDay !== partOfDay) return false;
+    if (providerId && s.providerId !== providerId) return false;
+    return true;
+  });
+  if (!matched.length) return null;
+  return matched.slice(0, 6).map((s) => ({
+    startAt: s.startAt,
+    when: s.when,
+    label: s.when,
+    provider: s.providerName,
+    providerId: s.providerId,
+  }));
+}
 
 function looksIncomplete(buf: string): boolean {
   if (INCOMPLETE.test(buf)) return true;
@@ -106,7 +166,11 @@ export class CallSession {
   private lookupReassured = false;
   private queuedDuringLookup: string[] = [];
   private recentAiTexts: string[] = [];
+  private lastAiReply = "";
+  private llmGenerating = false;
   private lastSpokeAt = 0;
+  private playEpoch = 0;
+  private staleSlots = false;
 
   constructor(private ws: WebSocket, private streamId: string, private callUuid: string, private info: CallInfo) {}
 
@@ -193,7 +257,16 @@ export class CallSession {
           }
           return;
         }
-        if (this.isAiTalking() && !this.userBuf && BACKCHANNEL.test(t)) return; // "okay" while AI talks: just listening
+        if (
+          shouldIgnoreBackchannel(t, {
+            hasUserBuf: !!this.userBuf,
+            isAiTalking: this.isAiTalking(),
+            isLlmGenerating: this.llmGenerating,
+            lastAiReply: this.lastAiReply,
+          })
+        ) {
+          return;
+        }
         if (this.isGreetingPlaying) {
           // While opening greeting is playing, ignore single-word noise/backchannels.
           // If caller clearly speaks 2+ non-backchannel words, stop greeting and capture their request.
@@ -226,6 +299,7 @@ export class CallSession {
     // Greet immediately from cached audio — no LLM round trip for the first words
     const opening = openingLine(this.session);
     this.messages.push({ role: "assistant", content: opening });
+    this.lastAiReply = opening;
     this.recordAiText(opening);
     try {
       this.isGreetingPlaying = true;
@@ -271,10 +345,8 @@ export class CallSession {
   }
 
   private isLikelyEcho(text: string): boolean {
-    if (!this.speaking && Date.now() - this.lastSpokeAt > 800) return false;
-    const norm = normalizeSpeech(text);
-    if (words(norm) < 6 || norm.length < 28) return false;
-    return this.recentAiTexts.some((ai) => ai.includes(norm) || norm.includes(ai));
+    const active = this.speaking || Date.now() - this.lastSpokeAt <= 2500;
+    return isEchoMatch(text, this.recentAiTexts, active);
   }
 
   private playAudio(chunk: Buffer) {
@@ -286,6 +358,7 @@ export class CallSession {
       this.latencies.push(ms);
       log.info("reply latency", { ms, callId: this.session?.callId });
     }
+    this.playEpoch++;
     this.lastSpokeAt = Date.now();
     this.bytesQueued += chunk.length;
     this.speaking = true;
@@ -293,6 +366,7 @@ export class CallSession {
   }
 
   private clearAudio() {
+    this.playEpoch++;
     this.sendPlivo({ event: "clearAudio", streamId: this.streamId });
     this.speaking = false;
     this.bytesQueued = 0;
@@ -304,14 +378,17 @@ export class CallSession {
   private waitPlayed(): Promise<void> {
     if (!this.speaking) return Promise.resolve();
     const name = `cp${++this.seq}`;
+    const epochAtSend = this.playEpoch;
     const estimateMs = Math.ceil((this.bytesQueued / 8000) * 1000) + 400; // 8 kHz mu-law = 8000 bytes/s + 400ms network buffer
     return new Promise<void>((resolve) => {
       const done = () => {
         if (this.pendingCheckpoint?.name === name) this.pendingCheckpoint = null;
         clearTimeout(timer);
-        this.speaking = false;
-        this.bytesQueued = 0;
-        this.lastSpokeAt = Date.now();
+        if (this.playEpoch === epochAtSend) {
+          this.speaking = false;
+          this.bytesQueued = 0;
+          this.lastSpokeAt = Date.now();
+        }
         resolve();
       };
       const timer = setTimeout(done, estimateMs);
@@ -349,6 +426,7 @@ export class CallSession {
     if (/^[.,?!;:\s]+$/.test(text)) return;
     log.info("caller turn", { text, callId: this.session?.callId });
     if (this.responding) this.interrupt();
+    this.lastAiReply = "";
     this.messages.push({ role: "user", content: text });
     this.turnEndedAt = Date.now();
     this.firstAudioLogged = false;
@@ -459,6 +537,7 @@ export class CallSession {
       let calls: ToolCall[] = [];
       let fullText = "";
       try {
+        this.llmGenerating = true;
         for await (const ev of chatStream(this.messages, tools, signal)) {
           if (ev.type === "text") for (const s of splitter.push(ev.delta)) this.queueSpeech(s, signal, spoken);
           else { calls = ev.toolCalls; fullText = ev.text; }
@@ -470,13 +549,18 @@ export class CallSession {
           return;
         }
         throw e;
+      } finally {
+        this.llmGenerating = false;
       }
       const tail = splitter.flush();
       if (tail) this.queueSpeech(tail, signal, spoken);
       if (signal.aborted) return;
 
       const replyText = fullText || spoken.join(" ");
-      if (replyText) log.info("assistant reply", { reply: replyText, callId: this.session?.callId });
+      if (replyText) {
+        this.lastAiReply = replyText;
+        log.info("assistant reply", { reply: replyText, callId: this.session?.callId });
+      }
 
       // No tool calls -> push final assistant text cleanly and check closing/post-booking hangup
       if (!calls.length) {
@@ -489,8 +573,21 @@ export class CallSession {
         break;
       }
 
-      // Hold off barge-in aborts while tool lookups execute so OpenAI tool_calls history is NEVER corrupted
-      const hasApiLookup = calls.some((c) => API_TOOLS.has(c.function.name as ToolName) || c.function.name === "transfer_to_staff");
+      const parsedCalls = calls.map((c) => {
+        const name = c.function.name as ToolName;
+        let args: Record<string, unknown> = {};
+        try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { /* bad JSON from model */ }
+        const instantSlots =
+          name === "check_availability" && !this.staleSlots
+            ? matchPreloadedSlots(this.session.upcomingSlots, args, this.session.clinic.timezone)
+            : null;
+        return { call: c, name, args, instantSlots };
+      });
+
+      // Hold off barge-in aborts while real network lookups execute so OpenAI tool_calls history is NEVER corrupted
+      const hasApiLookup = parsedCalls.some(
+        (p) => (API_TOOLS.has(p.name) && !p.instantSlots) || p.name === "transfer_to_staff",
+      );
       if (hasApiLookup) {
         this.lookupInFlight = true;
         this.lookupReassured = false;
@@ -498,29 +595,34 @@ export class CallSession {
 
       try {
         // Dead air while we look something up feels robotic: say a quick bridge if the AI didn't already.
-        const lookup = calls.find((c) => API_TOOLS.has(c.function.name as ToolName) && c.function.name !== "opt_out_calls");
-        const fillerPromise = lookup && !spoken.length ? this.filler(lookup.function.name, signal) : Promise.resolve(null);
+        const lookup = parsedCalls.find((p) => API_TOOLS.has(p.name) && p.name !== "opt_out_calls");
+        const fillerPromise = lookup && !spoken.length ? this.filler(lookup.name, signal) : Promise.resolve(null);
 
         let runAgain = false;
         let endToolCalled = false;
         let bookedNow = false;
-        const results = await Promise.all(calls.map(async (c) => {
-          const name = c.function.name as ToolName;
-          let args: Record<string, unknown> = {};
-          try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { /* bad JSON from model */ }
+        const results = await Promise.all(parsedCalls.map(async ({ call: c, name, args, instantSlots }) => {
           let result: Record<string, unknown>;
           if (API_TOOLS.has(name)) {
-            if (name === "book_appointment" && this.session.isDemoFallback) {
-              await this.ensureRealSession();
+            if (instantSlots) {
+              result = { ok: true, slots: instantSlots, source: "preloaded" };
+            } else {
+              if (name === "book_appointment" && this.session.isDemoFallback) {
+                await this.ensureRealSession();
+              }
+              result = await api.tool(name, this.session.callId, args);
             }
-            result = await api.tool(name, this.session.callId, args);
-            log.info("tool", { name, ok: result.ok !== false, persisted: !result._fallback, callId: this.session.callId });
+            log.info("tool", { name, ok: result.ok !== false, persisted: !result._fallback, instant: !!instantSlots, callId: this.session.callId });
             runAgain = true;
-            if (name === "book_appointment" && result.ok !== false) {
-              this.bookingCompleted = true;
-              bookedNow = true;
-              if (result.smsSent !== true) {
-                this.sendBookingSms(args, result);
+            if (name === "book_appointment") {
+              if (result.ok !== false) {
+                this.bookingCompleted = true;
+                bookedNow = true;
+                if (result.smsSent !== true) {
+                  this.sendBookingSms(args, result);
+                }
+              } else {
+                this.staleSlots = true;
               }
             }
           } else if (name === "end_call") {
@@ -605,7 +707,9 @@ export class CallSession {
   private sendBookingSms(args: Record<string, unknown>, result: Record<string, any>) {
     try {
       const rawCallback = typeof args.callbackPhone === "string" ? args.callbackPhone.trim() : "";
-      const isMeaningfulPhone = rawCallback.replace(/\D/g, "").length >= 10;
+      const cbDigits = rawCallback.replace(/\D/g, "");
+      const isPlaceholderPhone = /^(1234567890|0123456789|(\d)\2{9})$/.test(cbDigits.slice(-10));
+      const isMeaningfulPhone = cbDigits.length >= 10 && !isPlaceholderPhone;
       const phoneToUse = isMeaningfulPhone ? rawCallback : this.info.from;
       const targetPhone = plivo.normalizePhone(phoneToUse);
 

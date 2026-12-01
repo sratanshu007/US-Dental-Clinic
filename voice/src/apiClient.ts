@@ -21,7 +21,7 @@ let availabilityFailCount = 0;
 let lastAvailabilityFailTime = 0;
 
 async function post(path: string, body: unknown, opts: { timeoutMs?: number; critical?: boolean } = {}): Promise<Response> {
-  const timeoutMs = opts.timeoutMs ?? (opts.critical ? 10_000 : 3500);
+  const timeoutMs = opts.timeoutMs ?? (opts.critical ? 15_000 : 2500);
 
   // Only skip fast read-only lookups when API is repeatedly unreachable; never skip critical call/booking writes
   if (!opts.critical && availabilityFailCount >= 2 && Date.now() - lastAvailabilityFailTime < 60_000) {
@@ -295,7 +295,7 @@ export async function tool(name: string, callId: string, args: Record<string, un
   const critical = CRITICAL_TOOLS.has(name);
   try {
     const r = await post(`/tools/${encodeURIComponent(name)}`, { callId, args: clean }, {
-      timeoutMs: critical ? 10_000 : 3500,
+      timeoutMs: critical ? 15_000 : 2500,
       critical,
     });
     if (r.status < 400) {

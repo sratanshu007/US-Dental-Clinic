@@ -71,52 +71,67 @@ async function loadScheduleContext(opts: {
   excludeAppointmentId?: string;
 }, q: Q = db) {
   const { clinic, rangeStart, rangeEnd, excludeAppointmentId } = opts;
-  const [providersRaw, activeAppts, pmsBusy, allRangeAppts, excludedRow] = await Promise.all([
+  const fetchProviders = () =>
     opts.providersOverride
       ? Promise.resolve(opts.providersOverride)
       : q.query.providers.findMany({
           where: and(eq(schema.providers.clinicId, clinic.id), eq(schema.providers.active, true)),
-        }),
+        });
+  const fetchRangeAppts = () =>
     q.query.appointments.findMany({
       where: and(
         eq(schema.appointments.clinicId, clinic.id),
-        inArray(schema.appointments.status, [...ACTIVE_STATUSES]),
         lt(schema.appointments.startAt, rangeEnd),
         gte(schema.appointments.endAt, rangeStart),
       ),
-    }),
+      columns: { id: true, status: true, providerId: true, startAt: true, endAt: true, pmsAptNum: true },
+    });
+  const fetchPmsBusy = () =>
     q.query.pmsBusyBlocks.findMany({
       where: and(
         eq(schema.pmsBusyBlocks.clinicId, clinic.id),
         lt(schema.pmsBusyBlocks.startAt, rangeEnd),
         gte(schema.pmsBusyBlocks.endAt, rangeStart),
       ),
-    }),
-    q.query.appointments.findMany({
-      where: and(
-        eq(schema.appointments.clinicId, clinic.id),
-        lt(schema.appointments.startAt, rangeEnd),
-        gte(schema.appointments.endAt, rangeStart),
-      ),
-      columns: { pmsAptNum: true, id: true },
-    }),
+    });
+  const fetchExcluded = () =>
     excludeAppointmentId
       ? q.query.appointments.findFirst({ where: eq(schema.appointments.id, excludeAppointmentId), columns: { pmsAptNum: true } })
-      : Promise.resolve(null),
-  ]);
+      : Promise.resolve(null);
+
+  // A Drizzle transaction (`q !== db`) shares one PoolClient — run queries sequentially on `tx` to avoid pg concurrent-query warnings;
+  // on the top-level pool (`q === db`), run in parallel.
+  let providersRaw: Array<{ id: string; name: string }>;
+  let rangeAppts: Awaited<ReturnType<typeof fetchRangeAppts>>;
+  let pmsBusy: Awaited<ReturnType<typeof fetchPmsBusy>>;
+  let excludedRow: Awaited<ReturnType<typeof fetchExcluded>>;
+  if (q === db) {
+    [providersRaw, rangeAppts, pmsBusy, excludedRow] = await Promise.all([
+      fetchProviders(),
+      fetchRangeAppts(),
+      fetchPmsBusy(),
+      fetchExcluded(),
+    ]);
+  } else {
+    providersRaw = await fetchProviders();
+    rangeAppts = await fetchRangeAppts();
+    pmsBusy = await fetchPmsBusy();
+    excludedRow = await fetchExcluded();
+  }
 
   const providers = opts.providerId
     ? providersRaw.filter((p) => p.id === opts.providerId)
     : providersRaw;
   if (opts.providerId && !providers.length) throw badRequest("Unknown provider");
 
-  const booked: BusyBlock[] = activeAppts
-    .filter((a) => a.id !== excludeAppointmentId)
+  const activeSet = new Set<string>(ACTIVE_STATUSES);
+  const booked: BusyBlock[] = rangeAppts
+    .filter((a) => a.id !== excludeAppointmentId && activeSet.has(a.status))
     .map((a) => ({ id: a.id, providerId: a.providerId, startAt: a.startAt, endAt: a.endAt }));
 
   // Our own bookings that were pushed to the PMS come back as busy blocks; don't count them twice.
   const pushed = new Set(
-    allRangeAppts
+    rangeAppts
       .filter((a) => a.pmsAptNum !== null && a.id !== excludeAppointmentId)
       .map((a) => a.pmsAptNum),
   );
@@ -190,28 +205,43 @@ const stripFreeProviders = ({ freeProviders: _fp, ...slot }: InternalSlot): Slot
 /** Free slots for one local date. With providers: a slot is free if any (or the chosen) provider is free. */
 export async function getAvailability(opts: {
   clinicId: string;
+  clinic?: Clinic;
+  durationMin?: number;
   date: string; // YYYY-MM-DD in clinic time
   serviceId?: string | null;
   providerId?: string | null;
   excludeAppointmentId?: string;
 }, q: Q = db): Promise<Slot[]> {
-  const clinic = await getClinic(opts.clinicId, q);
+  const clinic = opts.clinic ?? (await getClinic(opts.clinicId, q));
   const tz = clinic.timezone;
   const windows = openWindows(clinic.businessHours, opts.date, tz);
   if (!windows.length) return [];
 
   const dayStart = DateTime.fromISO(opts.date, { zone: tz }).startOf("day");
   const dayEnd = dayStart.plus({ days: 1 });
-  const [duration, ctx] = await Promise.all([
-    serviceDuration(clinic, opts.serviceId, q),
-    loadScheduleContext({
+  let duration: number;
+  let ctx: Awaited<ReturnType<typeof loadScheduleContext>>;
+  if (q === db) {
+    [duration, ctx] = await Promise.all([
+      opts.durationMin !== undefined ? Promise.resolve(opts.durationMin) : serviceDuration(clinic, opts.serviceId, q),
+      loadScheduleContext({
+        clinic,
+        rangeStart: dayStart.toJSDate(),
+        rangeEnd: dayEnd.toJSDate(),
+        providerId: opts.providerId,
+        excludeAppointmentId: opts.excludeAppointmentId,
+      }, q),
+    ]);
+  } else {
+    duration = opts.durationMin !== undefined ? opts.durationMin : await serviceDuration(clinic, opts.serviceId, q);
+    ctx = await loadScheduleContext({
       clinic,
       rangeStart: dayStart.toJSDate(),
       rangeEnd: dayEnd.toJSDate(),
       providerId: opts.providerId,
       excludeAppointmentId: opts.excludeAppointmentId,
-    }, q),
-  ]);
+    }, q);
+  }
   const earliest = DateTime.now().plus({ minutes: 30 }); // don't offer slots starting in < 30 min
   return computeDaySlots(clinic, opts.date, duration, ctx.providers, ctx.booked, earliest).map(stripFreeProviders);
 }
@@ -404,6 +434,8 @@ export async function upsertPatient(
 
 export interface BookInput {
   clinicId: string;
+  clinic?: Clinic;
+  durationMin?: number;
   patientPhone: string;
   firstName?: string;
   lastName?: string;
@@ -422,7 +454,8 @@ export interface BookInput {
 
 /** Book a slot. Serialized per clinic with an advisory lock so two callers can't take the same slot. */
 export async function bookAppointment(input: BookInput): Promise<Appointment> {
-  const clinic = await getClinic(input.clinicId);
+  const clinic = input.clinic ?? (await getClinic(input.clinicId));
+  const durationMin = input.durationMin ?? (await serviceDuration(clinic, input.serviceId));
   // If an ISO timestamp lacks an explicit timezone offset (e.g. from fallback slots), interpret it in clinic local time
   const hasZone = /([zZ]|[+-]\d{2}:?\d{2})$/.test(input.startAt);
   const start = hasZone ? DateTime.fromISO(input.startAt) : DateTime.fromISO(input.startAt, { zone: clinic.timezone });
@@ -433,6 +466,8 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${clinic.id}))`);
     const free = await getAvailability({
       clinicId: clinic.id,
+      clinic,
+      durationMin,
       date: localDate,
       serviceId: input.serviceId,
       providerId: input.providerId,
@@ -478,16 +513,23 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
   });
 
   const when = speakable(appt.created.startAt, clinic.timezone);
+  const sideEffects: Promise<unknown>[] = [
+    bookedText(clinic, appt.patient, appt.created).then((text) =>
+      sendSms(clinic, appt.patient, text, "BOOKED", { skipConsentCheck: true }),
+    ),
+  ];
   if (input.source !== "STAFF") {
-    await notifyClinic(
-      clinic.id,
-      "NEW_BOOKING",
-      input.rescheduledFromId ? "Appointment rescheduled" : "New appointment booked",
-      `${input.rescheduledFromId ? "Rescheduled" : "Booked"} by AI for ${when}. Open the app for details.`,
-      `/appointments/${appt.created.id}`,
+    sideEffects.push(
+      notifyClinic(
+        clinic.id,
+        "NEW_BOOKING",
+        input.rescheduledFromId ? "Appointment rescheduled" : "New appointment booked",
+        `${input.rescheduledFromId ? "Rescheduled" : "Booked"} by AI for ${when}. Open the app for details.`,
+        `/appointments/${appt.created.id}`,
+      ),
     );
   }
-  await sendSms(clinic, appt.patient, await bookedText(clinic, appt.patient, appt.created), "BOOKED", { skipConsentCheck: true });
+  await Promise.all(sideEffects);
   queuePmsPush(clinic, appt.created.id, input.rescheduledFromId);
   return appt.created;
 }

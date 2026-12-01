@@ -23,7 +23,7 @@ export const TOOLS = {
     startAt: str("Exact startAt value from Upcoming available appointment slots or check_availability."),
     firstName: str("Caller's first name."),
     lastName: str("Caller's last name if provided."),
-    callbackPhone: str("Caller's 10-digit phone number (omit if using the number they are calling from)."),
+    callbackPhone: str("ONLY pass if the caller explicitly spoke a different 10-digit phone number. Leave omitted/empty if using the number they are calling from."),
     serviceId: str("serviceId from the clinic's services list, if matched."),
     providerId: str("providerId if the caller chose a specific dentist."),
     reason: str("Short reason for visit, e.g. 'cleaning', 'tooth pain', 'check-up', 'Invisalign'."),

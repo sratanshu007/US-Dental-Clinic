@@ -7,7 +7,7 @@ import { and, asc, eq, gte, inArray, sql } from "drizzle-orm";
 import { DateTime } from "luxon";
 import { z } from "zod";
 import { db, schema } from "../db";
-import type { Patient } from "../db/schema";
+import type { Clinic, Patient } from "../db/schema";
 import { audit } from "../lib/audit";
 import { encrypt } from "../lib/crypto";
 import { dobHash, MAX_VERIFY_ATTEMPTS, normalizeDob, sameName } from "../lib/identity";
@@ -56,6 +56,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   }).parse(req.body);
 
   let clinicId: string;
+  let clinic: Clinic | null = null;
   let patient: Patient | null = null;
   let purpose: "RECEPTION" | "NO_SHOW_REBOOK" | "FEEDBACK" = "RECEPTION";
   let appointmentId: string | null = null;
@@ -63,23 +64,24 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
 
   if (b.direction === "INBOUND") {
     const to = normalizeUsPhone(b.to);
-    let clinic = to ? await db.query.clinics.findFirst({ where: eq(schema.clinics.aiPhoneNumber, to) }) : null;
-    if (!clinic && to) {
+    let found = to ? await db.query.clinics.findFirst({ where: eq(schema.clinics.aiPhoneNumber, to) }) : null;
+    if (!found && to) {
       // Extra numbers (Pro plan)
       const extra = await db.query.clinicNumbers.findFirst({ where: eq(schema.clinicNumbers.number, to) });
-      if (extra) clinic = await db.query.clinics.findFirst({ where: eq(schema.clinics.id, extra.clinicId) });
+      if (extra) found = await db.query.clinics.findFirst({ where: eq(schema.clinics.id, extra.clinicId) });
     }
     // Fallback: If no clinic matches this specific number, but only one active clinic exists, use it
-    if (!clinic) {
+    if (!found) {
       const activeClinics = await db.query.clinics.findMany({
         where: eq(schema.clinics.active, true),
         limit: 2,
       });
       if (activeClinics.length === 1) {
-        clinic = activeClinics[0];
+        found = activeClinics[0];
       }
     }
-    if (!clinic || !clinic.active || !clinic.aiEnabled || !billingAllowsService(clinic)) throw notFound("No active clinic for this number");
+    if (!found || !found.active || !found.aiEnabled || !billingAllowsService(found)) throw notFound("No active clinic for this number");
+    clinic = found;
     clinicId = clinic.id;
     const from = normalizeUsPhone(b.from);
     if (from) {
@@ -98,11 +100,10 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     patient = task.patient;
     purpose = task.purpose;
     appointmentId = task.appointmentId;
-    const clinicTz = (await getClinic(clinicId)).timezone;
-    if (task.appointment) missedAppointment = { when: speakable(task.appointment.startAt, clinicTz), service: task.appointment.service?.name ?? null };
+    clinic = await getClinic(clinicId);
+    if (task.appointment) missedAppointment = { when: speakable(task.appointment.startAt, clinic.timezone), service: task.appointment.service?.name ?? null };
   }
 
-  const clinic = await getClinic(clinicId);
   const f = features(clinic);
 
   const [[call], services, providers] = await Promise.all([
@@ -235,24 +236,27 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         callbackPhone: z.string().optional(),
       }).parse(args);
       const bookPhone = phone ?? normalizeUsPhone(a.callbackPhone);
-      const validService = a.serviceId
-        ? await db.query.services.findFirst({ where: and(eq(schema.services.id, a.serviceId), eq(schema.services.clinicId, clinic.id), eq(schema.services.active, true)) })
-        : null;
-      const validProvider = a.providerId
-        ? await db.query.providers.findFirst({ where: and(eq(schema.providers.id, a.providerId), eq(schema.providers.clinicId, clinic.id), eq(schema.providers.active, true)) })
-        : null;
-      // An unverified caller may book, but may not rename an existing patient record on this number.
-      const onFile = bookPhone
-        ? await db.query.patients.findFirst({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, bookPhone)) })
-        : null;
-      const mayEdit = !onFile || call.verifiedPatientId === onFile.id;
       if (a.dateOfBirth && !normalizeDob(a.dateOfBirth)) {
         return res.json({ ok: false, error: "That date of birth didn't sound right. Ask again for month, day and year." });
       }
       if (!bookPhone) return res.json({ ok: false, error: "Need a phone number for the appointment. Ask the caller for their 10 digit number." });
+      const [validService, validProvider, onFile] = await Promise.all([
+        a.serviceId
+          ? db.query.services.findFirst({ where: and(eq(schema.services.id, a.serviceId), eq(schema.services.clinicId, clinic.id), eq(schema.services.active, true)) })
+          : Promise.resolve(null),
+        a.providerId
+          ? db.query.providers.findFirst({ where: and(eq(schema.providers.id, a.providerId), eq(schema.providers.clinicId, clinic.id), eq(schema.providers.active, true)) })
+          : Promise.resolve(null),
+        db.query.patients.findFirst({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, bookPhone)) }),
+      ]);
+      // An unverified caller may book, but may not rename an existing patient record on this number.
+      const mayEdit = !onFile || call.verifiedPatientId === onFile.id;
       try {
         const appt = await bookAppointment({
-          clinicId: clinic.id, patientPhone: bookPhone,
+          clinicId: clinic.id,
+          clinic,
+          durationMin: validService?.durationMin ?? clinic.slotMinutes,
+          patientPhone: bookPhone,
           firstName: mayEdit || !onFile?.firstName ? a.firstName : undefined,
           lastName: mayEdit || !onFile?.lastName ? a.lastName : undefined,
           startAt: a.startAt, serviceId: validService?.id, providerId: validProvider?.id, reason: a.reason,
@@ -263,29 +267,29 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
           insurance: mayEdit ? a.insurance : undefined,
           source: call.direction === "INBOUND" ? "AI_CALL" : "AI_OUTBOUND",
         });
-        await db.update(schema.calls).set({ patientId: appt.patientId }).where(eq(schema.calls.id, call.id));
-        await setOutcome(call.id, "BOOKED", appt.id);
-        // CRM: move an open lead to "Appointment booked", or add new patients as a contact
         const when = speakable(appt.startAt, tz);
-        const openLead = await openLeadForPhone(clinic.id, bookPhone);
+        const [, openLead, patientRow] = await Promise.all([
+          db.update(schema.calls).set({ patientId: appt.patientId, outcome: "BOOKED", appointmentId: appt.id }).where(eq(schema.calls.id, call.id)),
+          openLeadForPhone(clinic.id, bookPhone),
+          onFile ? Promise.resolve(onFile) : db.query.patients.findFirst({ where: eq(schema.patients.id, appt.patientId) }),
+          log("BOOKED", appt.id),
+        ]);
         if (openLead) {
-          if (["NEW", "CONTACTED"].includes(openLead.status)) await setStage(openLead, "APPT", "AI receptionist");
-          await logActivity(openLead, "APPT", `AI booked an appointment for ${when}.`, "AI receptionist");
-        } else {
-          const p = await db.query.patients.findFirst({ where: eq(schema.patients.id, appt.patientId) });
-          if (p?.isNew) {
-            await createLead({
-              clinicId: clinic.id, phone: bookPhone, patientId: p.id, name: [a.firstName, a.lastName].filter(Boolean).join(" "),
-              interest: a.reason ?? "New patient visit", source: call.direction === "INBOUND" ? "AI call" : "AI outbound", stage: "APPT",
-              tags: ["New patient"], actor: "AI receptionist", activity: { type: "APPT", text: `AI booked an appointment for ${when}.` },
-            });
-          }
+          await Promise.all([
+            ["NEW", "CONTACTED"].includes(openLead.status) ? setStage(openLead, "APPT", "AI receptionist") : Promise.resolve(),
+            logActivity(openLead, "APPT", `AI booked an appointment for ${when}.`, "AI receptionist"),
+          ]);
+        } else if (patientRow?.isNew) {
+          await createLead({
+            clinicId: clinic.id, clinic, phone: bookPhone, patientId: patientRow.id, name: [a.firstName, a.lastName].filter(Boolean).join(" "),
+            interest: a.reason ?? "New patient visit", source: call.direction === "INBOUND" ? "AI call" : "AI outbound", stage: "APPT",
+            tags: ["New patient"], actor: "AI receptionist", activity: { type: "APPT", text: `AI booked an appointment for ${when}.` },
+          });
         }
-        await log("BOOKED", appt.id);
         return res.json({
           ok: true,
           appointmentId: appt.id,
-          when: speakable(appt.startAt, tz),
+          when,
           smsSent: !appConfig.dryRun && clinic.smsEnabled,
         });
       } catch (e) {
