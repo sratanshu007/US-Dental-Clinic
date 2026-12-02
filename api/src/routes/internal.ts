@@ -529,7 +529,15 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       const a = z.object({ name: z.string().optional(), interest: z.string().min(2).max(300), callbackPhone: z.string().optional() }).parse(args);
       const leadPhone = normalizeUsPhone(a.callbackPhone) ?? phone;
       if (!leadPhone) return res.json({ ok: false, error: "Ask for a callback number first." });
-      const patient = await upsertPatient(clinic.id, leadPhone, { firstName: a.name?.split(" ")[0], lastName: a.name?.split(" ").slice(1).join(" ") || undefined });
+      const existingPatient = await db.query.patients.findFirst({
+        where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, leadPhone)),
+      });
+      const maySetName = !existingPatient || call.verifiedPatientId === existingPatient.id;
+      const patient = await upsertPatient(
+        clinic.id,
+        leadPhone,
+        maySetName ? { firstName: a.name?.split(" ")[0], lastName: a.name?.split(" ").slice(1).join(" ") || undefined } : {},
+      );
       const existing = await openLeadForPhone(clinic.id, leadPhone);
       let leadId: string;
       if (existing) {

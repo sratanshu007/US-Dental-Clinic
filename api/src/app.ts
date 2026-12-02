@@ -51,21 +51,33 @@ export function createApp() {
   app.use(express.urlencoded({ extended: false })); // Plivo webhooks are form-encoded
 
   // Webhooks + internal: server-to-server, no CORS
-  app.use("/webhooks", webhookRouter);
+  const publicWebhookLimiter = rateLimit({ windowMs: 60_000, limit: 600, standardHeaders: true, legacyHeaders: false });
+  const patientLinkLimiter = rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false });
+  app.use("/webhooks", publicWebhookLimiter, webhookRouter);
   app.use("/internal", internalRouter);
   // Public secure-link pages for patients (no login; token + check question)
-  app.use("/p", patientRouter);
+  app.use("/p", patientLinkLimiter, patientRouter);
 
-  const allowAnyOrigin = config.corsOrigins.includes("*") || config.corsOrigins.length === 0;
+  const allowedOrigins = new Set(config.corsOrigins.filter((o) => o && o !== "*"));
+  try {
+    if (config.webAppUrl) allowedOrigins.add(new URL(config.webAppUrl).origin);
+  } catch { /* ignore invalid webAppUrl */ }
+  const allowAnyNonProd =
+    config.env !== "production" && (config.corsOrigins.includes("*") || config.corsOrigins.length === 0);
+
   const browser = cors({
     origin: (origin, callback) => {
       // Allow non-browser requests (mobile, server-to-server, curl)
-      if (!origin || allowAnyOrigin || config.corsOrigins.includes(origin)) {
+      if (!origin || allowAnyNonProd || allowedOrigins.has(origin)) {
         return callback(null, true);
       }
-      // Allow any onrender.com dashboard or localhost preview
-      if (typeof origin === "string" && (origin.endsWith(".onrender.com") || origin.includes("localhost") || origin.includes("127.0.0.1"))) {
-        return callback(null, true);
+      if (config.env !== "production") {
+        try {
+          const parsed = new URL(origin);
+          if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
+            return callback(null, true);
+          }
+        } catch { /* invalid origin rejected */ }
       }
       callback(null, false);
     },
