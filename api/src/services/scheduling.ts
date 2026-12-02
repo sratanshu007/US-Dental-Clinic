@@ -437,6 +437,7 @@ export interface BookInput {
   clinic?: Clinic;
   durationMin?: number;
   patientPhone: string;
+  patientName?: string;
   firstName?: string;
   lastName?: string;
   email?: string;
@@ -502,6 +503,7 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
         patientId: patient.id,
         providerId: slot.providerId,
         serviceId: input.serviceId ?? null,
+        patientName: input.patientName?.trim() || [input.firstName, input.lastName].filter(Boolean).join(" ").trim() || null,
         startAt: new Date(slot.startAt),
         endAt: new Date(slot.endAt),
         source: input.source,
@@ -541,11 +543,89 @@ export async function cancelOpenTasks(appointmentId: string, tx: Pick<typeof db,
     .where(and(eq(schema.outboundTasks.appointmentId, appointmentId), inArray(schema.outboundTasks.status, ["PENDING"])));
 }
 
+export interface OverrideBookInput {
+  clinicId: string;
+  clinic?: Clinic;
+  durationMin?: number;
+  patientPhone: string;
+  patientName?: string;
+  firstName?: string;
+  lastName?: string;
+  email?: string;
+  startAt: string;
+  serviceId?: string | null;
+  providerId?: string | null;
+  reason?: string;
+  source: "STAFF";
+  smsConsent?: boolean;
+  callConsent?: boolean;
+  dateOfBirth?: string;
+  insurance?: string;
+  rescheduledFromId?: string;
+}
+
+/** Staff-only override booking when booking outside defined slots or capacity. */
+export async function bookAppointmentOverride(input: OverrideBookInput): Promise<Appointment> {
+  const clinic = input.clinic ?? (await getClinic(input.clinicId));
+  const durationMin = input.durationMin ?? (await serviceDuration(clinic, input.serviceId));
+  const hasZone = /([zZ]|[+-]\d{2}:?\d{2})$/.test(input.startAt);
+  const start = hasZone ? DateTime.fromISO(input.startAt) : DateTime.fromISO(input.startAt, { zone: clinic.timezone });
+  if (!start.isValid) throw badRequest("Invalid startAt");
+
+  const startDate = start.toJSDate();
+  const endDate = start.plus({ minutes: durationMin }).toJSDate();
+
+  const appt = await db.transaction(async (tx) => {
+    const patient = await upsertPatient(clinic.id, input.patientPhone, {
+      firstName: input.firstName,
+      lastName: input.lastName,
+      email: input.email,
+      smsConsent: input.smsConsent,
+      callConsent: input.callConsent,
+      dateOfBirth: input.dateOfBirth,
+      insurance: input.insurance,
+      consentSource: input.source,
+    }, tx);
+
+    if (input.rescheduledFromId) {
+      await tx
+        .update(schema.appointments)
+        .set({ status: "RESCHEDULED", statusChangedAt: new Date() })
+        .where(and(eq(schema.appointments.id, input.rescheduledFromId), eq(schema.appointments.clinicId, clinic.id)));
+      await cancelOpenTasks(input.rescheduledFromId, tx);
+    }
+
+    const [created] = await tx
+      .insert(schema.appointments)
+      .values({
+        clinicId: clinic.id,
+        patientId: patient.id,
+        providerId: input.providerId ?? null,
+        serviceId: input.serviceId ?? null,
+        slotId: null,
+        patientName: input.patientName?.trim() || [input.firstName, input.lastName].filter(Boolean).join(" ").trim() || null,
+        startAt: startDate,
+        endAt: endDate,
+        source: input.source,
+        reason: input.reason?.slice(0, 200),
+        rescheduledFromId: input.rescheduledFromId,
+      })
+      .returning();
+    return { created, patient };
+  });
+
+  await bookedText(clinic, appt.patient, appt.created).then((text) =>
+    sendSms(clinic, appt.patient, text, "BOOKED", { skipConsentCheck: true }),
+  );
+  queuePmsPush(clinic, appt.created.id, input.rescheduledFromId);
+  return appt.created;
+}
+
 /** Staff (or the auto no-show job) marks what happened. Triggers follow-ups. */
 export async function setAppointmentStatus(
   clinicId: string,
   appointmentId: string,
-  status: "BOOKED" | "CONFIRMED" | "SHOWED" | "NO_SHOW" | "CANCELLED",
+  status: "BOOKED" | "CONFIRMED" | "SHOWED" | "NO_SHOW" | "CANCELLED" | "NEEDS_RESCHEDULE",
 ): Promise<Appointment> {
   const clinic = await getClinic(clinicId);
   const existing = await db.query.appointments.findFirst({

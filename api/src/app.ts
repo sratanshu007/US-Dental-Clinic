@@ -10,6 +10,7 @@ import { clinicRouter } from "./routes/clinic";
 import { crmRouter } from "./routes/crm";
 import { internalRouter } from "./routes/internal";
 import { patientRouter } from "./routes/patient";
+import { slotsRouter } from "./routes/slots";
 import { webhookRouter } from "./routes/webhooks";
 import { integrationsRouter } from "./routes/integrations";
 import { pool } from "./db";
@@ -80,6 +81,7 @@ export function createApp() {
   app.use("/auth", authRouter);
   app.use("/api/crm", crmRouter);
   app.use("/api/integrations", integrationsRouter);
+  app.use("/api/slots", slotsRouter);
   app.use("/api", clinicRouter);
   app.use("/admin", adminRouter);
 

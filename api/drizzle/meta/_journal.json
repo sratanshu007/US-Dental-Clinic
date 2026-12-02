@@ -36,6 +36,20 @@
       "when": 1795498016656,
       "tag": "0004_concerned_zarda",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796189803178,
+      "tag": "0005_slots_module",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796192188252,
+      "tag": "0006_appointment_patient_name",
+      "breakpoints": true
     }
   ]
 }

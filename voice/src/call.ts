@@ -13,7 +13,7 @@
 import crypto from "node:crypto";
 import WebSocket from "ws";
 import * as api from "./apiClient";
-import type { Session, UpcomingSlot } from "./apiClient";
+import type { Session } from "./apiClient";
 import { config } from "./config";
 import { chatStream, type Message, SentenceSplitter, summarize, type ToolCall } from "./llm";
 import { log } from "./log";
@@ -71,39 +71,6 @@ export function shouldIgnoreBackchannel(
   if (PASSIVE_BACKCHANNEL.test(t)) return true;
   // Only drop "yes"/"sure"/"okay" while the LLM is mid-generation or the AI didn't just ask a question
   return state.isLlmGenerating || !/\?\s*$/.test(state.lastAiReply);
-}
-
-function slotLocalDate(startAt: string, timeZone: string): string {
-  if (/^\d{4}-\d{2}-\d{2}T/.test(startAt) && !/([zZ]|[+-]\d{2}:?\d{2})$/.test(startAt)) {
-    return startAt.slice(0, 10);
-  }
-  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(startAt));
-}
-
-export function matchPreloadedSlots(
-  upcomingSlots: UpcomingSlot[] | undefined,
-  args: Record<string, unknown>,
-  timeZone = "America/Chicago",
-): Array<Record<string, unknown>> | null {
-  if (!upcomingSlots?.length) return null;
-  const dateArg = typeof args.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(args.date) ? args.date.slice(0, 10) : null;
-  const partOfDay = typeof args.partOfDay === "string" && args.partOfDay !== "any" ? args.partOfDay : null;
-  const providerId = typeof args.providerId === "string" && args.providerId ? args.providerId : null;
-
-  const matched = upcomingSlots.filter((s) => {
-    if (dateArg && slotLocalDate(s.startAt, timeZone) !== dateArg) return false;
-    if (partOfDay && s.partOfDay && s.partOfDay !== partOfDay) return false;
-    if (providerId && s.providerId !== providerId) return false;
-    return true;
-  });
-  if (!matched.length) return null;
-  return matched.slice(0, 6).map((s) => ({
-    startAt: s.startAt,
-    when: s.when,
-    label: s.when,
-    provider: s.providerName,
-    providerId: s.providerId,
-  }));
 }
 
 function looksIncomplete(buf: string): boolean {
@@ -170,7 +137,6 @@ export class CallSession {
   private llmGenerating = false;
   private lastSpokeAt = 0;
   private playEpoch = 0;
-  private staleSlots = false;
 
   constructor(private ws: WebSocket, private streamId: string, private callUuid: string, private info: CallInfo) {}
 
@@ -577,16 +543,12 @@ export class CallSession {
         const name = c.function.name as ToolName;
         let args: Record<string, unknown> = {};
         try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { /* bad JSON from model */ }
-        const instantSlots =
-          name === "check_availability" && !this.staleSlots
-            ? matchPreloadedSlots(this.session.upcomingSlots, args, this.session.clinic.timezone)
-            : null;
-        return { call: c, name, args, instantSlots };
+        return { call: c, name, args };
       });
 
       // Hold off barge-in aborts while real network lookups execute so OpenAI tool_calls history is NEVER corrupted
       const hasApiLookup = parsedCalls.some(
-        (p) => (API_TOOLS.has(p.name) && !p.instantSlots) || p.name === "transfer_to_staff",
+        (p) => API_TOOLS.has(p.name) || p.name === "transfer_to_staff",
       );
       if (hasApiLookup) {
         this.lookupInFlight = true;
@@ -601,28 +563,22 @@ export class CallSession {
         let runAgain = false;
         let endToolCalled = false;
         let bookedNow = false;
-        const results = await Promise.all(parsedCalls.map(async ({ call: c, name, args, instantSlots }) => {
+        const results = await Promise.all(parsedCalls.map(async ({ call: c, name, args }) => {
           let result: Record<string, unknown>;
           if (API_TOOLS.has(name)) {
-            if (instantSlots) {
-              result = { ok: true, slots: instantSlots, source: "preloaded" };
-            } else {
-              if (name === "book_appointment" && this.session.isDemoFallback) {
-                await this.ensureRealSession();
-              }
-              result = await api.tool(name, this.session.callId, args);
+            if (this.session.isDemoFallback) {
+              await this.ensureRealSession();
             }
-            log.info("tool", { name, ok: result.ok !== false, persisted: !result._fallback, instant: !!instantSlots, callId: this.session.callId });
+            result = await api.tool(name, this.session.callId, args);
+            log.info("tool", { name, ok: result.ok !== false, persisted: !result._fallback, callId: this.session.callId });
             runAgain = true;
-            if (name === "book_appointment") {
-              if (result.ok !== false) {
+            if (name === "book_slot") {
+              if (result.ok === true) {
                 this.bookingCompleted = true;
                 bookedNow = true;
                 if (result.smsSent !== true) {
                   this.sendBookingSms(args, result);
                 }
-              } else {
-                this.staleSlots = true;
               }
             }
           } else if (name === "end_call") {
@@ -651,7 +607,7 @@ export class CallSession {
         this.messages.push({ role: "assistant", content: fullText || fillerText || null, tool_calls: calls });
         this.messages.push(...results);
 
-        // If the AI invoked both book_appointment and end_call before verbally confirming, speak confirmation first
+        // If the AI invoked both book_slot and end_call before verbally confirming, speak confirmation first
         if (endToolCalled && !(bookedNow && !replyText)) {
           this.endRequested = true;
         }
@@ -706,7 +662,9 @@ export class CallSession {
 
   private sendBookingSms(args: Record<string, unknown>, result: Record<string, any>) {
     try {
-      const rawCallback = typeof args.callbackPhone === "string" ? args.callbackPhone.trim() : "";
+      const rawCallback = typeof (args.phone ?? args.callbackPhone) === "string"
+        ? String(args.phone ?? args.callbackPhone).trim()
+        : "";
       const cbDigits = rawCallback.replace(/\D/g, "");
       const isPlaceholderPhone = /^(1234567890|0123456789|(\d)\2{9})$/.test(cbDigits.slice(-10));
       const isMeaningfulPhone = cbDigits.length >= 10 && !isPlaceholderPhone;

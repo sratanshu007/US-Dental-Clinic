@@ -10,6 +10,7 @@ const IDLE_MINUTES = 15; // HIPAA: automatic logoff
 const NAV: { href: string; label: string; badge?: boolean; crm?: boolean }[] = [
   { href: "/dashboard", label: "Dashboard" },
   { href: "/appointments", label: "Appointments" },
+  { href: "/slots", label: "Slots" },
   { href: "/patients", label: "Patients" },
   { href: "/crm", label: "CRM", crm: true },
   { href: "/calls", label: "Calls" },

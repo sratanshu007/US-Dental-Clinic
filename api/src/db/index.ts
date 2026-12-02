@@ -76,6 +76,17 @@ async function syncEnums(client: PoolClient) {
       await client.query("ALTER TYPE billing_status ADD VALUE IF NOT EXISTS 'MANUAL'");
     }
   }
+
+  // Ensure 'NEEDS_RESCHEDULE' is present in appointment_status (idempotent, outside transaction)
+  const needsReschedCheck = await client.query(`
+    SELECT 1 FROM pg_enum
+    JOIN pg_type ON pg_enum.enumtypid = pg_type.oid
+    WHERE pg_type.typname = 'appointment_status' AND pg_enum.enumlabel = 'NEEDS_RESCHEDULE'
+  `);
+  if ((needsReschedCheck.rowCount ?? 0) === 0) {
+    console.log("[db:migrate] Adding 'NEEDS_RESCHEDULE' value to appointment_status enum...");
+    await client.query("ALTER TYPE appointment_status ADD VALUE IF NOT EXISTS 'NEEDS_RESCHEDULE'");
+  }
 }
 
 /**
@@ -132,6 +143,18 @@ async function syncSchemaObjects(client: PoolClient) {
       created_at timestamptz DEFAULT now() NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS slots (
+      id text PRIMARY KEY NOT NULL,
+      clinic_id text NOT NULL REFERENCES clinics(id),
+      slot_date date NOT NULL,
+      start_time time(0) NOT NULL,
+      capacity integer DEFAULT 1 NOT NULL,
+      is_open boolean DEFAULT true NOT NULL,
+      created_at timestamptz DEFAULT now() NOT NULL,
+      updated_at timestamptz DEFAULT now() NOT NULL,
+      CONSTRAINT slots_capacity_range CHECK (capacity >= 1 AND capacity <= 20)
+    );
+
     -- Required columns
     ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version integer NOT NULL DEFAULT 0;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_logins integer NOT NULL DEFAULT 0;
@@ -155,10 +178,13 @@ async function syncSchemaObjects(client: PoolClient) {
     ALTER TABLE clinics ADD COLUMN IF NOT EXISTS pms_provider_map jsonb NOT NULL DEFAULT '{}'::jsonb;
     ALTER TABLE clinics ADD COLUMN IF NOT EXISTS pms_last_sync_at timestamptz;
     ALTER TABLE clinics ADD COLUMN IF NOT EXISTS pms_sync_error text;
+    ALTER TABLE clinics ADD COLUMN IF NOT EXISTS slot_window_days integer NOT NULL DEFAULT 7;
 
     ALTER TABLE appointments ADD COLUMN IF NOT EXISTS pms_apt_num integer;
     ALTER TABLE appointments ADD COLUMN IF NOT EXISTS pms_synced_at timestamptz;
     ALTER TABLE appointments ADD COLUMN IF NOT EXISTS pms_error text;
+    ALTER TABLE appointments ADD COLUMN IF NOT EXISTS slot_id text;
+    ALTER TABLE appointments ADD COLUMN IF NOT EXISTS patient_name text;
 
     ALTER TABLE calls ADD COLUMN IF NOT EXISTS verified_patient_id text;
     ALTER TABLE calls ADD COLUMN IF NOT EXISTS verified_at timestamptz;
@@ -180,13 +206,15 @@ async function syncSchemaObjects(client: PoolClient) {
     BEGIN
       FOR fk_rec IN
         SELECT * FROM (VALUES
-          ('clinic_numbers', 'clinic_id', 'clinics', 'id', 'clinic_numbers_clinic_id_clinics_id_fk'),
-          ('pms_busy_blocks', 'clinic_id', 'clinics', 'id', 'pms_busy_blocks_clinic_id_clinics_id_fk'),
-          ('usage_periods', 'clinic_id', 'clinics', 'id', 'usage_periods_clinic_id_clinics_id_fk'),
-          ('patient_links', 'clinic_id', 'clinics', 'id', 'patient_links_clinic_id_clinics_id_fk'),
-          ('patient_links', 'patient_id', 'patients', 'id', 'patient_links_patient_id_patients_id_fk'),
-          ('patient_links', 'appointment_id', 'appointments', 'id', 'patient_links_appointment_id_appointments_id_fk')
-        ) AS t(tbl_name, col_name, ref_tbl, ref_col, con_name)
+          ('clinic_numbers', 'clinic_id', 'clinics', 'id', 'clinic_numbers_clinic_id_clinics_id_fk', 'NO ACTION'),
+          ('pms_busy_blocks', 'clinic_id', 'clinics', 'id', 'pms_busy_blocks_clinic_id_clinics_id_fk', 'NO ACTION'),
+          ('usage_periods', 'clinic_id', 'clinics', 'id', 'usage_periods_clinic_id_clinics_id_fk', 'NO ACTION'),
+          ('patient_links', 'clinic_id', 'clinics', 'id', 'patient_links_clinic_id_clinics_id_fk', 'NO ACTION'),
+          ('patient_links', 'patient_id', 'patients', 'id', 'patient_links_patient_id_patients_id_fk', 'NO ACTION'),
+          ('patient_links', 'appointment_id', 'appointments', 'id', 'patient_links_appointment_id_appointments_id_fk', 'NO ACTION'),
+          ('slots', 'clinic_id', 'clinics', 'id', 'slots_clinic_id_clinics_id_fk', 'NO ACTION'),
+          ('appointments', 'slot_id', 'slots', 'id', 'appointments_slot_id_slots_id_fk', 'SET NULL')
+        ) AS t(tbl_name, col_name, ref_tbl, ref_col, con_name, on_delete)
       LOOP
         SELECT EXISTS (
           SELECT 1
@@ -206,18 +234,21 @@ async function syncSchemaObjects(client: PoolClient) {
 
         IF NOT fk_exists THEN
           EXECUTE format(
-            'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES %I(%I) ON DELETE NO ACTION ON UPDATE NO ACTION',
-            fk_rec.tbl_name, fk_rec.con_name, fk_rec.col_name, fk_rec.ref_tbl, fk_rec.ref_col
+            'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (%I) REFERENCES %I(%I) ON DELETE %s ON UPDATE NO ACTION',
+            fk_rec.tbl_name, fk_rec.con_name, fk_rec.col_name, fk_rec.ref_tbl, fk_rec.ref_col, fk_rec.on_delete
           );
         END IF;
       END LOOP;
     END $$;
 
-    -- Indexes (including the 3 missing composite indexes from migration 0002)
+    -- Indexes (including the 3 missing composite indexes from migration 0002 & slots module 0005)
     CREATE UNIQUE INDEX IF NOT EXISTS pms_busy_clinic_apt ON pms_busy_blocks USING btree (clinic_id, pms_apt_num);
     CREATE INDEX IF NOT EXISTS pms_busy_clinic_start ON pms_busy_blocks USING btree (clinic_id, start_at);
     CREATE UNIQUE INDEX IF NOT EXISTS usage_clinic_period ON usage_periods USING btree (clinic_id, period);
     CREATE INDEX IF NOT EXISTS patient_links_patient ON patient_links USING btree (patient_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS slots_clinic_date_time ON slots USING btree (clinic_id, slot_date, start_time);
+    CREATE INDEX IF NOT EXISTS slots_clinic_date ON slots USING btree (clinic_id, slot_date);
+    CREATE INDEX IF NOT EXISTS appointments_slot_id ON appointments USING btree (slot_id);
   `);
 }
 
@@ -228,12 +259,12 @@ async function syncSchemaObjects(client: PoolClient) {
 async function verifySchemaComplete(client: PoolClient): Promise<{ ok: boolean; reasons: string[] }> {
   const reasons: string[] = [];
 
-  // 1. Check ALL ENUM types & values from migrations 0000–0004
+  // 1. Check ALL ENUM types & values from migrations 0000–0005
   const enumChecks = await client.query(`
     SELECT pg_type.typname, pg_enum.enumlabel
     FROM pg_enum
     JOIN pg_type ON pg_enum.enumtypid = pg_type.oid
-    WHERE pg_type.typname IN ('billing_status', 'plan', 'pms_type', 'patient_link_purpose', 'sms_style');
+    WHERE pg_type.typname IN ('appointment_status', 'billing_status', 'plan', 'pms_type', 'patient_link_purpose', 'sms_style');
   `);
   const enumsByTyp = new Map<string, Set<string>>();
   for (const row of enumChecks.rows) {
@@ -242,6 +273,7 @@ async function verifySchemaComplete(client: PoolClient): Promise<{ ok: boolean; 
   }
 
   const requiredEnums: Record<string, string[]> = {
+    appointment_status: ["BOOKED", "CONFIRMED", "SHOWED", "NO_SHOW", "CANCELLED", "RESCHEDULED", "NEEDS_RESCHEDULE"],
     billing_status: ["TRIAL", "MANUAL", "ACTIVE", "PAST_DUE", "CANCELED"],
     plan: ["STARTER", "GROWTH", "PRO"],
     pms_type: ["NONE", "OPEN_DENTAL"],
@@ -259,11 +291,11 @@ async function verifySchemaComplete(client: PoolClient): Promise<{ ok: boolean; 
     }
   }
 
-  // 2. Check ALL Tables from migrations 0000–0004
+  // 2. Check ALL Tables from migrations 0000–0005
   const requiredTables = [
     "appointments", "audit_logs", "calls", "clinics", "crm_activities", "crm_tasks",
     "feedback", "leads", "notifications", "outbound_tasks", "patients", "providers",
-    "push_tokens", "services", "sessions", "sms_messages", "users",
+    "push_tokens", "services", "sessions", "slots", "sms_messages", "users",
     "clinic_numbers", "pms_busy_blocks", "usage_periods", "patient_links",
   ];
   const tableCheck = await client.query(
@@ -283,8 +315,9 @@ async function verifySchemaComplete(client: PoolClient): Promise<{ ok: boolean; 
       "billing_status", "billing_email", "stripe_customer_id", "stripe_subscription_id",
       "usage_alert_period", "pms_type", "pms_customer_key_enc", "pms_clinic_num",
       "pms_operatory_num", "pms_provider_map", "pms_last_sync_at", "pms_sync_error",
+      "slot_window_days",
     ],
-    appointments: ["pms_apt_num", "pms_synced_at", "pms_error"],
+    appointments: ["pms_apt_num", "pms_synced_at", "pms_error", "slot_id", "patient_name"],
     calls: ["verified_patient_id", "verified_at", "verify_attempts"],
     patients: ["call_consent_at", "call_consent_source", "call_opt_out", "dob_hash", "dob_enc", "insurance_enc", "pms_pat_num"],
   };
@@ -300,8 +333,11 @@ async function verifySchemaComplete(client: PoolClient): Promise<{ ok: boolean; 
     }
   }
 
-  // 4. Check ALL Indexes from migrations 0001–0002
-  const requiredIndexes = ["pms_busy_clinic_apt", "pms_busy_clinic_start", "usage_clinic_period", "patient_links_patient"];
+  // 4. Check ALL Indexes from migrations 0001–0005
+  const requiredIndexes = [
+    "pms_busy_clinic_apt", "pms_busy_clinic_start", "usage_clinic_period", "patient_links_patient",
+    "slots_clinic_date_time", "slots_clinic_date", "appointments_slot_id",
+  ];
   const indexCheck = await client.query(
     `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = ANY($1)`,
     [requiredIndexes]
@@ -332,6 +368,8 @@ async function verifySchemaComplete(client: PoolClient): Promise<{ ok: boolean; 
     "patient_links.clinic_id->clinics.id",
     "patient_links.patient_id->patients.id",
     "patient_links.appointment_id->appointments.id",
+    "slots.clinic_id->clinics.id",
+    "appointments.slot_id->slots.id",
   ];
   for (const sig of requiredFks) {
     if (!fkSigSet.has(sig)) reasons.push(`Foreign key ${sig} is missing`);

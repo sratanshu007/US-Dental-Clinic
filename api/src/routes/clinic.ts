@@ -7,7 +7,7 @@ import { z } from "zod";
 import { db, schema } from "../db";
 import { audit } from "../lib/audit";
 import { decrypt, encrypt } from "../lib/crypto";
-import { ah, badRequest, notFound } from "../lib/http";
+import { ah, badRequest, HttpError, notFound } from "../lib/http";
 import { normalizeUsPhone } from "../lib/phone";
 import { dobHash, normalizeDob } from "../lib/identity";
 import { newPassword, passwordProblem } from "../lib/password";
@@ -17,8 +17,9 @@ import { planView } from "../middleware/plan";
 import { clinicScope, requireAuth, requireRole } from "../middleware/auth";
 import { dailySummary, rangeSummary } from "../services/reports";
 import {
-  bookAppointment, findNextSlots, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
+  bookAppointment, bookAppointmentOverride, findNextSlots, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
 } from "../services/scheduling";
+import { bookSlot, toDbTime } from "../services/slots";
 import { publicUser } from "./auth";
 
 export const clinicRouter = Router();
@@ -59,7 +60,7 @@ clinicRouter.get("/dashboard", ah(async (req, res) => {
         gte(schema.appointments.startAt, now),
         inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"]),
       ),
-      with: { patient: true, provider: true, service: true },
+      with: { patient: true, provider: true, service: true, slot: true },
       orderBy: asc(schema.appointments.startAt),
       limit: 8,
     }),
@@ -103,6 +104,9 @@ clinicRouter.get("/dashboard", ah(async (req, res) => {
 const apptView = (a: any) => ({
   id: a.id, startAt: a.startAt, endAt: a.endAt, status: a.status, source: a.source, reason: a.reason,
   confirmedAt: a.confirmedAt, reminderSentAt: a.reminderSentAt,
+  slotId: a.slotId ?? null,
+  patientName: a.patientName ?? null,
+  slot: a.slot ? { id: a.slot.id, date: a.slot.slotDate, time: String(a.slot.startTime).slice(0, 5), capacity: a.slot.capacity, isOpen: a.slot.isOpen } : null,
   patient: a.patient ? patientView(a.patient) : undefined,
   provider: a.provider ? { id: a.provider.id, name: a.provider.name } : null,
   service: a.service ? { id: a.service.id, name: a.service.name } : null,
@@ -128,7 +132,7 @@ clinicRouter.get("/appointments", ah(async (req, res) => {
       q.providerId ? eq(schema.appointments.providerId, q.providerId) : undefined,
       q.source === "STAFF" ? eq(schema.appointments.source, "STAFF") : q.source === "AI" ? inArray(schema.appointments.source, ["AI_CALL", "AI_OUTBOUND", "SMS"]) : undefined,
     ),
-    with: { patient: true, provider: true, service: true },
+    with: { patient: true, provider: true, service: true, slot: true },
     orderBy: asc(schema.appointments.startAt),
   });
   const term = q.q?.trim().toLowerCase();
@@ -146,7 +150,7 @@ clinicRouter.get("/appointments/:id", ah(async (req, res) => {
   const clinicId = clinicScope(req);
   const a = await db.query.appointments.findFirst({
     where: and(eq(schema.appointments.id, req.params.id), eq(schema.appointments.clinicId, clinicId)),
-    with: { patient: true, provider: true, service: true },
+    with: { patient: true, provider: true, service: true, slot: true },
   });
   if (!a) throw notFound();
   await audit(req, { action: "VIEW_APPOINTMENT", entity: "appointment", entityId: a.id, clinicId });
@@ -163,37 +167,114 @@ clinicRouter.post("/appointments", ah(async (req, res) => {
   const clinicId = clinicScope(req);
   const b = z.object({
     phone: z.string(), firstName: z.string().optional(), lastName: z.string().optional(), email: z.string().email().optional(),
-    startAt: z.string(), serviceId: z.string().optional(), providerId: z.string().optional(), reason: z.string().max(200).optional(),
+    slotId: z.string().optional(), startAt: z.string().optional(), override: z.boolean().optional(),
+    serviceId: z.string().optional(), providerId: z.string().optional(), reason: z.string().max(200).optional(),
     smsConsent: z.boolean().optional(), callConsent: z.boolean().optional(), dateOfBirth: z.string().optional(),
     insurance: z.string().max(200).optional(),
   }).parse(req.body);
+  if (!b.slotId && !b.startAt) throw badRequest("Choose a slot or start time");
   if (b.dateOfBirth && !normalizeDob(b.dateOfBirth)) throw badRequest("Invalid date of birth");
   const phone = normalizeUsPhone(b.phone);
   if (!phone) throw badRequest("Invalid phone number");
-  const appt = await bookAppointment({ ...b, clinicId, patientPhone: phone, source: "STAFF" });
+  const fullName = [b.firstName, b.lastName].filter(Boolean).join(" ").trim() || undefined;
+
+  let appt;
+  if (b.slotId) {
+    const out = await bookSlot({
+      clinicId, slotId: b.slotId, patientPhone: phone, patientName: fullName, firstName: b.firstName, lastName: b.lastName, email: b.email,
+      serviceId: b.serviceId, providerId: b.providerId, reason: b.reason, smsConsent: b.smsConsent,
+      callConsent: b.callConsent, dateOfBirth: b.dateOfBirth, insurance: b.insurance, source: "STAFF",
+      override: b.override === true,
+    });
+    if (!out.ok) {
+      throw new HttpError(409, out.message, {
+        requiresOverride: out.error === "slot_full",
+        reason: out.reason,
+        booked: out.booked,
+        capacity: out.capacity,
+        isOpen: out.isOpen,
+      });
+    }
+    appt = out.appointment;
+  } else {
+    const clinic = await getClinic(clinicId);
+    const hasZone = /([zZ]|[+-]\d{2}:?\d{2})$/.test(b.startAt!);
+    const dt = (hasZone ? DateTime.fromISO(b.startAt!) : DateTime.fromISO(b.startAt!, { zone: clinic.timezone })).setZone(clinic.timezone);
+    if (!dt.isValid) throw badRequest("Invalid startAt");
+    const matchedSlot = await db.query.slots.findFirst({
+      where: and(
+        eq(schema.slots.clinicId, clinicId),
+        eq(schema.slots.slotDate, dt.toISODate()!),
+        eq(schema.slots.startTime, toDbTime(dt.toFormat("HH:mm"))),
+      ),
+    });
+    if (matchedSlot) {
+      const out = await bookSlot({
+        clinicId, clinic, slotId: matchedSlot.id, patientPhone: phone, patientName: fullName, firstName: b.firstName, lastName: b.lastName, email: b.email,
+        serviceId: b.serviceId, providerId: b.providerId, reason: b.reason, smsConsent: b.smsConsent,
+        callConsent: b.callConsent, dateOfBirth: b.dateOfBirth, insurance: b.insurance, source: "STAFF",
+        override: b.override === true,
+      });
+      if (!out.ok) {
+        throw new HttpError(409, out.message, {
+          requiresOverride: true, reason: out.reason, booked: out.booked, capacity: out.capacity, isOpen: out.isOpen,
+        });
+      }
+      appt = out.appointment;
+    } else if (b.override) {
+      appt = await bookAppointmentOverride({ ...b, clinicId, clinic, startAt: b.startAt!, patientPhone: phone, patientName: fullName, source: "STAFF" });
+    } else {
+      appt = await bookAppointment({ ...b, clinicId, clinic, startAt: b.startAt!, patientPhone: phone, patientName: fullName, source: "STAFF" });
+    }
+  }
   await audit(req, { action: "CREATE_APPOINTMENT", entity: "appointment", entityId: appt.id, clinicId });
   res.status(201).json(appt);
 }));
 
 clinicRouter.post("/appointments/:id/reschedule", ah(async (req, res) => {
   const clinicId = clinicScope(req);
-  const { startAt } = z.object({ startAt: z.string() }).parse(req.body);
+  const { slotId, startAt, override } = z.object({
+    slotId: z.string().optional(),
+    startAt: z.string().optional(),
+    override: z.boolean().optional(),
+  }).parse(req.body);
+  if (!slotId && !startAt) throw badRequest("Choose a slot or start time");
   const old = await db.query.appointments.findFirst({
     where: and(eq(schema.appointments.id, req.params.id), eq(schema.appointments.clinicId, clinicId)),
     with: { patient: true },
   });
   if (!old) throw notFound();
-  const appt = await bookAppointment({
-    clinicId, patientPhone: old.patient.phone, startAt, serviceId: old.serviceId, providerId: old.providerId,
-    reason: old.reason ?? undefined, source: "STAFF", rescheduledFromId: old.id,
-  });
+
+  let appt;
+  if (slotId) {
+    const out = await bookSlot({
+      clinicId, slotId, patientPhone: old.patient.phone, patientName: old.patientName ?? undefined, serviceId: old.serviceId, providerId: old.providerId,
+      reason: old.reason ?? undefined, source: "STAFF", rescheduledFromId: old.id, override: override === true,
+    });
+    if (!out.ok) {
+      throw new HttpError(409, out.message, {
+        requiresOverride: out.error === "slot_full", reason: out.reason, booked: out.booked, capacity: out.capacity, isOpen: out.isOpen,
+      });
+    }
+    appt = out.appointment;
+  } else if (override) {
+    appt = await bookAppointmentOverride({
+      clinicId, patientPhone: old.patient.phone, patientName: old.patientName ?? undefined, startAt: startAt!, serviceId: old.serviceId, providerId: old.providerId,
+      reason: old.reason ?? undefined, source: "STAFF", rescheduledFromId: old.id,
+    });
+  } else {
+    appt = await bookAppointment({
+      clinicId, patientPhone: old.patient.phone, patientName: old.patientName ?? undefined, startAt: startAt!, serviceId: old.serviceId, providerId: old.providerId,
+      reason: old.reason ?? undefined, source: "STAFF", rescheduledFromId: old.id,
+    });
+  }
   await audit(req, { action: "RESCHEDULE_APPOINTMENT", entity: "appointment", entityId: appt.id, clinicId, meta: { from: old.id } });
   res.json(appt);
 }));
 
 clinicRouter.patch("/appointments/:id/status", ah(async (req, res) => {
   const clinicId = clinicScope(req);
-  const { status } = z.object({ status: z.enum(["BOOKED", "CONFIRMED", "SHOWED", "NO_SHOW", "CANCELLED"]) }).parse(req.body);
+  const { status } = z.object({ status: z.enum(["BOOKED", "CONFIRMED", "SHOWED", "NO_SHOW", "CANCELLED", "NEEDS_RESCHEDULE"]) }).parse(req.body);
   const appt = await setAppointmentStatus(clinicId, req.params.id, status);
   await audit(req, { action: "SET_APPOINTMENT_STATUS", entity: "appointment", entityId: appt.id, clinicId, meta: { status } });
   res.json(appt);
@@ -393,7 +474,7 @@ clinicRouter.get("/reports/daily", ah(async (req, res) => {
       gte(schema.appointments.startAt, day.startOf("day").toJSDate()),
       lt(schema.appointments.startAt, day.endOf("day").toJSDate()),
     ),
-    with: { patient: true, provider: true, service: true },
+    with: { patient: true, provider: true, service: true, slot: true },
     orderBy: asc(schema.appointments.startAt),
   });
   await audit(req, { action: "VIEW_DAILY_REPORT", clinicId, meta: { date: summary.date } });
@@ -459,6 +540,7 @@ clinicRouter.patch("/settings", ownerOnly, ah(async (req, res) => {
     website: z.string().nullable().optional(),
     businessHours: hoursSchema.optional(),
     slotMinutes: z.number().int().min(5).max(120).optional(),
+    slotWindowDays: z.number().int().min(1).max(30).optional(),
     aiEnabled: z.boolean().optional(),
     aiGreeting: z.string().max(500).nullable().optional(),
     aiExtraInstructions: z.string().max(4000).nullable().optional(),

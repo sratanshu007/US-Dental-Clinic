@@ -55,8 +55,8 @@ export function cachedAudio(text: string): Promise<Buffer> {
 
 // Short bridges a person says before looking something up. Chosen per tool, rotated so they don't repeat.
 export const FILLERS: Record<string, string[]> = {
-  check_availability: ["Let me check what's open.", "Sure, let me take a look.", "One sec, let me check the schedule."],
-  book_appointment: ["Perfect, let me book that.", "Great, one moment while I put that in.", "Okay, booking that now."],
+  get_available_slots: ["Let me check what's open.", "Sure, let me take a look.", "One sec, let me check the schedule."],
+  book_slot: ["Perfect, let me book that.", "Great, one moment while I put that in.", "Okay, booking that now."],
   verify_caller: ["Thanks, one moment.", "Got it, let me pull that up.", "Thank you, one sec."],
   find_my_appointments: ["Let me pull that up.", "One moment.", "Sure, let me look."],
   reschedule_appointment: ["Okay, moving that now.", "Sure, one moment.", "Got it, let me change that."],

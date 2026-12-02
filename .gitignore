@@ -4,15 +4,22 @@ node_modules
 */node_modules/
 */node_modules
 dist/
+*/dist/
 build/
+*/build/
 .next/
+*/.next/
 .expo/
+*/.expo/
+.vercel/
+*/.vercel/
 web/out/
 mobile/ios/
 mobile/android/
 __pycache__/
 .venv/
 *.pyc
+*.tsbuildinfo
 
 # Environment & secrets (strictly excluded)
 *.env
@@ -20,19 +27,36 @@ __pycache__/
 .env
 .env.*
 .env.local
+.env.*.local
 .env.development.local
 .env.test.local
 .env.production.local
+*.pem
+*.key
+*.p8
+*.p12
+*.jks
+*.crt
+*.cer
+*.mobileprovision
 !.env.example
 !*/.env.example
 !*/*/.env.example
 
-# IDE & agent configs
+# IDE, AI agent workspaces & local data
 .claude/
 */.claude/
 */*/.claude/
+.gemini/
+*/.gemini/
 .idea/
 .vscode/
+uploads/
+coverage/
+logs/
+*.sqlite
+*.sqlite3
+*.db
 *.swp
 *.swo
 

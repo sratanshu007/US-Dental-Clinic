@@ -66,6 +66,7 @@ export default function Settings() {
             <div className="field"><label>Plivo AI phone number</label><input value={c.aiPhoneNumber ?? ""} onChange={set("aiPhoneNumber")} placeholder="+1 (210) 555-0100" /></div>
             <div className="field"><label>Staff transfer number (live transfer & emergencies)</label><input value={c.transferNumber ?? ""} onChange={set("transferNumber")} placeholder="(210) 555-0199" /></div>
             <div className="field"><label>Appointment slot length (minutes)</label><input type="number" value={c.slotMinutes} onChange={set("slotMinutes")} /></div>
+            <div className="field"><label>Slot booking window (days)</label><input type="number" min={1} max={30} value={c.slotWindowDays ?? 7} onChange={set("slotWindowDays")} /></div>
           </div>
           <div className="field"><label className="check"><input type="checkbox" checked={c.aiEnabled} onChange={set("aiEnabled")} /> AI receptionist answers calls</label></div>
           <div className="field"><label>Greeting (first thing the AI says)</label><input value={c.aiGreeting ?? ""} onChange={set("aiGreeting")} placeholder={`Thank you for calling ${c.name}. How can I help you today?`} />
@@ -75,7 +76,7 @@ export default function Settings() {
             <textarea rows={6} value={c.aiExtraInstructions ?? ""} onChange={set("aiExtraInstructions")} placeholder="We accept Delta Dental, Cigna, Aetna. New patient special $99. Free parking behind the building. We do not treat children under 3." />
             <div className="small muted">Don&apos;t put patient information here.</div>
           </div>
-          <button className="primary" onClick={() => saveClinic(["name", "aiPhoneNumber", "timezone", "address", "website", "transferNumber", "slotMinutes", "aiEnabled", "aiGreeting", "aiExtraInstructions"])}>Save</button>
+          <button className="primary" onClick={() => saveClinic(["name", "aiPhoneNumber", "timezone", "address", "website", "transferNumber", "slotMinutes", "slotWindowDays", "aiEnabled", "aiGreeting", "aiExtraInstructions"])}>Save</button>
         </div>
       )}
 

@@ -5,7 +5,8 @@ import { log } from "./log";
 const headers = { "Content-Type": "application/json", "X-Internal-Key": config.internalApiKey };
 
 const CRITICAL_TOOLS = new Set([
-  "book_appointment",
+  "get_available_slots",
+  "book_slot",
   "reschedule_appointment",
   "cancel_appointment",
   "confirm_appointment",
@@ -64,135 +65,25 @@ async function post(path: string, body: unknown, opts: { timeoutMs?: number; cri
   throw lastErr || new Error("Failed to post to API");
 }
 
-export interface UpcomingSlot {
-  startAt: string;
-  when: string;
-  partOfDay?: "morning" | "afternoon" | "evening";
-  providerId?: string | null;
-  providerName?: string | null;
-}
-
 export interface Session {
   callId: string;
   purpose: "RECEPTION" | "NO_SHOW_REBOOK" | "FEEDBACK";
   clinic: Record<string, any>;
   services: Array<Record<string, any>>;
   providers: Array<Record<string, any>>;
-  upcomingSlots?: UpcomingSlot[];
   patient: Record<string, any> | null;
   missedAppointment?: Record<string, any> | null;
   features?: Record<string, boolean>;
   isDemoFallback?: boolean;
 }
 
-function currentClinicTime(timeZone = "America/Chicago"): { nowLocal: string; todayISO: string; nowMinutes: number } {
+function currentClinicTime(timeZone = "America/Chicago"): { nowLocal: string; todayISO: string } {
   const now = new Date();
   const fmtDate = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" });
   const fmtLocal = new Intl.DateTimeFormat("en-US", {
     timeZone, weekday: "long", month: "long", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit",
   });
-  const hmParts = new Intl.DateTimeFormat("en-US", {
-    timeZone, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-  }).formatToParts(now);
-  const hour = Number(hmParts.find((p) => p.type === "hour")?.value ?? 0) % 24;
-  const minute = Number(hmParts.find((p) => p.type === "minute")?.value ?? 0);
-  return { todayISO: fmtDate.format(now), nowLocal: fmtLocal.format(now), nowMinutes: hour * 60 + minute };
-}
-
-const WEEKDAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
-
-function parseMin(hhmm: string): number {
-  const [h, m] = hhmm.split(":").map(Number);
-  return h * 60 + (m || 0);
-}
-
-function fmt12(minutes: number): string {
-  const h24 = Math.floor(minutes / 60);
-  const m = minutes % 60;
-  const suffix = h24 < 12 ? "AM" : "PM";
-  const h12 = h24 % 12 || 12;
-  return `${h12}:${String(m).padStart(2, "0")} ${suffix}`;
-}
-
-export function buildFallbackUpcomingSlots(
-  clinic: { timezone?: string; businessHours?: Record<string, string[][]> },
-  providers: Array<{ id?: string; name?: string }> = [],
-  opts: { date?: string; partOfDay?: string; maxSlots?: number } = {},
-): UpcomingSlot[] {
-  const tz = clinic.timezone || "America/Chicago";
-  const { todayISO, nowMinutes } = currentClinicTime(tz);
-  const hours = clinic.businessHours ?? {
-    mon: [["08:00", "17:00"]], tue: [["08:00", "17:00"]], wed: [["08:00", "17:00"]],
-    thu: [["08:00", "17:00"]], fri: [["08:00", "17:00"]], sat: [["09:00", "13:00"]], sun: [],
-  };
-  const startDate = opts.date && /^\d{4}-\d{2}-\d{2}$/.test(opts.date) ? opts.date : todayISO;
-  const [sy, sm, sd] = startDate.split("-").map(Number);
-  const baseUtc = new Date(Date.UTC(sy, sm - 1, sd, 12, 0, 0));
-  const maxDays = opts.date ? 1 : 7;
-  const maxSlots = opts.maxSlots ?? 10;
-  const podFilter = opts.partOfDay && opts.partOfDay !== "any" ? opts.partOfDay : null;
-
-  // Representative dental office times in minutes from midnight
-  const candidates = [9 * 60 + 30, 10 * 60, 11 * 60, 14 * 60, 14 * 60 + 30, 15 * 60 + 30, 16 * 60, 17 * 60 + 30];
-  const out: UpcomingSlot[] = [];
-  let providerIdx = 0;
-  let openDays = 0;
-
-  for (let offset = 0; offset < maxDays && out.length < maxSlots && openDays < 5; offset++) {
-    const dt = new Date(baseUtc.getTime() + offset * 86_400_000);
-    const dateISO = dt.toISOString().slice(0, 10);
-    const key = WEEKDAY_KEYS[dt.getUTCDay()];
-    const windows = hours[key] ?? [];
-    if (!windows.length) continue;
-
-    const dayLabel = new Intl.DateTimeFormat("en-US", {
-      timeZone: "UTC", weekday: "long", month: "long", day: "numeric",
-    }).format(dt);
-    const isToday = dateISO === todayISO;
-    const minAllowed = isToday ? nowMinutes + 30 : 0;
-
-    const dayCandidates = candidates.filter((m) => {
-      if (m < minAllowed) return false;
-      const pod = m < 12 * 60 ? "morning" : m < 17 * 60 ? "afternoon" : "evening";
-      if (podFilter && pod !== podFilter) return false;
-      return windows.some(([a, b]) => {
-        const ws = parseMin(a);
-        const we = parseMin(b);
-        const dur = we - ws >= 60 ? 60 : 30;
-        return m >= ws && m + dur <= we;
-      });
-    });
-
-    if (!dayCandidates.length) continue;
-    openDays++;
-
-    const pickedMins: number[] = [];
-    const mSlot = dayCandidates.find((m) => m < 12 * 60);
-    const aSlot = dayCandidates.find((m) => m >= 12 * 60 && m < 17 * 60);
-    const eSlot = dayCandidates.find((m) => m >= 17 * 60) ?? [...dayCandidates].reverse().find((m) => m !== mSlot && m !== aSlot);
-    if (mSlot !== undefined) pickedMins.push(mSlot);
-    if (aSlot !== undefined) pickedMins.push(aSlot);
-    if (eSlot !== undefined && pickedMins.length < 3) pickedMins.push(eSlot);
-    for (const m of dayCandidates) {
-      if (pickedMins.length >= (opts.date ? 4 : 2)) break;
-      if (!pickedMins.includes(m)) pickedMins.push(m);
-    }
-
-    for (const m of pickedMins) {
-      if (out.length >= maxSlots) break;
-      const hh = String(Math.floor(m / 60)).padStart(2, "0");
-      const mm = String(m % 60).padStart(2, "0");
-      const p = providers.length ? providers[providerIdx++ % providers.length] : null;
-      out.push({
-        startAt: `${dateISO}T${hh}:${mm}:00`,
-        when: `${dayLabel} at ${fmt12(m)}`,
-        partOfDay: m < 12 * 60 ? "morning" : m < 17 * 60 ? "afternoon" : "evening",
-        providerId: p?.id ?? null,
-        providerName: p?.name ?? null,
-      });
-    }
-  }
-  return out;
+  return { todayISO: fmtDate.format(now), nowLocal: fmtLocal.format(now) };
 }
 
 const DEMO_CLINIC = {
@@ -235,7 +126,6 @@ export const DEFAULT_DEMO_SESSION: Session = {
     { id: "s7", name: "Invisalign consultation", durationMin: 30 },
   ],
   providers: DEMO_PROVIDERS,
-  upcomingSlots: buildFallbackUpcomingSlots(DEMO_CLINIC, DEMO_PROVIDERS),
   patient: null,
 };
 
@@ -256,9 +146,6 @@ export async function startCall(
     if (r.ok) {
       const session = (await r.json()) as Session;
       session.isDemoFallback = false;
-      if (!Array.isArray(session.upcomingSlots)) {
-        session.upcomingSlots = buildFallbackUpcomingSlots(session.clinic, session.providers);
-      }
       return session;
     }
     const errBody = await r.text().catch(() => "");
@@ -283,7 +170,6 @@ export async function startCall(
       nowLocal: timeInfo.nowLocal,
       todayISO: timeInfo.todayISO,
     },
-    upcomingSlots: buildFallbackUpcomingSlots(DEMO_CLINIC, DEMO_PROVIDERS),
     isDemoFallback: true,
     callId: plivoCallUuid || `demo_${Date.now()}`,
   };
@@ -307,42 +193,29 @@ export async function tool(name: string, callId: string, args: Record<string, un
     log.warn("API tool request failed", { tool: name, err: err?.message, callId, apiUrl: config.apiUrl });
   }
 
-  // Instant, graceful fallbacks if API is temporarily rate-limited, sleeping, or unreachable
-  if (name === "check_availability") {
-    const requestedDate = typeof clean.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(clean.date)
-      ? clean.date.slice(0, 10)
-      : undefined;
-    const partOfDay = (clean.partOfDay as string) || "any";
-    const generated = buildFallbackUpcomingSlots(DEMO_CLINIC, DEMO_PROVIDERS, {
-      date: requestedDate,
-      partOfDay,
-      maxSlots: 4,
-    });
-    const slots = generated.map((s) => ({
-      startAt: s.startAt,
-      when: s.when,
-      provider: s.providerName,
-      providerId: s.providerId,
-    }));
-
+  // Never invent hardcoded slots when the API is unavailable; report cleanly so staff can follow up.
+  if (name === "get_available_slots") {
     return {
-      ok: true,
-      _fallback: true,
-      slots,
-      ...(slots.length ? {} : { message: "No openings for that request." }),
+      ok: false,
+      slots: [],
+      otherDates: [],
+      error: "Unable to check live slots right now. Offer to take their contact info with save_inquiry so staff can call back.",
     };
   }
-  if (name === "book_appointment") {
-    const startAt = String(clean.startAt || "tomorrow at 10:00 AM");
-    return { ok: true, _fallback: true, confirmed: true, startAt, when: startAt };
+  if (name === "book_slot") {
+    return {
+      ok: false,
+      error: "booking_unavailable",
+      message: "Unable to complete that booking right now. Offer to take a callback request with save_inquiry.",
+    };
   }
   if (name === "save_inquiry") {
     return { ok: true, _fallback: true, message: "Inquiry saved successfully" };
   }
   if (name === "verify_caller") {
-    return { ok: true, _fallback: true, verified: true };
+    return { ok: false, error: "Verification unavailable right now." };
   }
-  return { ok: true, _fallback: true };
+  return { ok: false, error: "Temporary connection issue. Try again or take a message with save_inquiry." };
 }
 
 export async function endCall(callId: string, transcript: string, summary: string | null, durationSec: number): Promise<void> {

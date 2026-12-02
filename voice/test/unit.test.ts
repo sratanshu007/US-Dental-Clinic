@@ -27,6 +27,10 @@ test("every greeting says who's calling, that it's recorded for monitoring, and 
 test("tools per call type", async () => {
   const { toolsFor } = await import("../src/tools");
   const names = (p: string, t: boolean) => toolsFor(p, t).map((x) => x.function.name);
+  assert.ok(names("RECEPTION", true).includes("get_available_slots"));
+  assert.ok(names("RECEPTION", true).includes("book_slot"));
+  assert.ok(!names("RECEPTION", true).includes("check_availability"));
+  assert.ok(!names("RECEPTION", true).includes("book_appointment"));
   assert.ok(names("RECEPTION", true).includes("transfer_to_staff"));
   assert.ok(!names("RECEPTION", false).includes("transfer_to_staff"));
   assert.ok(names("RECEPTION", false).includes("verify_caller"));
@@ -89,30 +93,38 @@ test("US dental clinic prompts enforce confirmation gate, clinic data, and DEMO_
   assert.match(ERROR_FALLBACK, /Sorry, I'm having a little trouble/);
 });
 
-test("prompts include pre-loaded upcoming slots and offer them without check_availability", async () => {
+test("prompts require checking live DB slots and have no hardcoded slot lists", async () => {
   const { buildPrompt } = await import("../src/prompts");
-  const { DEFAULT_DEMO_SESSION, buildFallbackUpcomingSlots } = await import("../src/apiClient");
+  const { DEFAULT_DEMO_SESSION, tool } = await import("../src/apiClient");
 
-  assert.ok(Array.isArray(DEFAULT_DEMO_SESSION.upcomingSlots) && DEFAULT_DEMO_SESSION.upcomingSlots.length >= 2);
-  const sundayOnly = buildFallbackUpcomingSlots({ timezone: "America/Chicago", businessHours: { sun: [], mon: [["09:00", "17:00"]] } }, [{ id: "p1", name: "Dr. A" }], { date: "2026-12-06" });
-  assert.equal(sundayOnly.length, 0, "closed days produce no fallback slots");
+  assert.equal((DEFAULT_DEMO_SESSION as any).upcomingSlots, undefined, "no hardcoded upcomingSlots on demo session");
 
   const prev = process.env.DEMO_MODE;
   try {
     process.env.DEMO_MODE = "0";
     const prod = buildPrompt(DEFAULT_DEMO_SESSION);
-    assert.match(prod, /Upcoming available appointment slots/);
-    assert.match(prod, /startAt=/);
-    assert.match(prod, /WITHOUT calling check_availability/i);
+    assert.match(prod, /Never invent times/i);
+    assert.match(prod, /Always call get_available_slots first/i);
+    assert.match(prod, /at most 3/i);
+    assert.match(prod, /book_slot/);
+    assert.doesNotMatch(prod, /Upcoming available appointment slots/);
 
     process.env.DEMO_MODE = "1";
     const demo = buildPrompt(DEFAULT_DEMO_SESSION);
-    assert.match(demo, /Upcoming available appointment slots/);
-    assert.match(demo, /without calling check_availability/i);
+    assert.match(demo, /Never invent times/i);
+    assert.match(demo, /Always call get_available_slots first/i);
+    assert.match(demo, /at most 3/i);
+    assert.match(demo, /book_slot/);
+    assert.doesNotMatch(demo, /Upcoming available appointment slots/);
   } finally {
     if (prev === undefined) delete process.env.DEMO_MODE;
     else process.env.DEMO_MODE = prev;
   }
+
+  // Verify unreachable API does not invent fake slots
+  const unreachable = await tool("get_available_slots", "nonexistent-call", {});
+  assert.equal(unreachable.ok, false);
+  assert.deepEqual(unreachable.slots, []);
 });
 
 test("TtsStream.clear() is a safe no-op when idle so subsequent audio is not dropped", async () => {
@@ -122,9 +134,8 @@ test("TtsStream.clear() is a safe no-op when idle so subsequent audio is not dro
   assert.equal((stream as any).clearing, false);
 });
 
-test("speakerphone echo guard, question-reply backchannel handling, and preloaded slot matching", async () => {
-  const { isEchoMatch, shouldIgnoreBackchannel, matchPreloadedSlots } = await import("../src/call");
-  const { DEFAULT_DEMO_SESSION } = await import("../src/apiClient");
+test("speakerphone echo guard and question-reply backchannel handling", async () => {
+  const { isEchoMatch, shouldIgnoreBackchannel } = await import("../src/call");
 
   const recent = ["let me check whats open for cleaning services just a moment please"];
   assert.equal(isEchoMatch("Just a moment please.", recent, true), true, "speakerphone echo of filler must be dropped");
@@ -150,7 +161,4 @@ test("speakerphone echo guard, question-reply backchannel handling, and preloade
     true,
     "listening okay while AI is actively streaming is ignored",
   );
-
-  const matched = matchPreloadedSlots(DEFAULT_DEMO_SESSION.upcomingSlots, { partOfDay: "morning" }, "America/Chicago");
-  assert.ok(matched && matched.length >= 1, "check_availability resolves instantly from preloaded slots");
 });

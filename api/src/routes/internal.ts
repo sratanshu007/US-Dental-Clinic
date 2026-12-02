@@ -19,8 +19,9 @@ import { addTask, createLead, logActivity, openLeadForPhone, setStage } from "..
 import { notifyClinic } from "../services/notify";
 import { billingAllowsService, features } from "../services/plans";
 import {
-  bookAppointment, findNextSlots, findSessionSlots, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
+  bookAppointment, findNextSlots, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
 } from "../services/scheduling";
+import { bookSlot, getAvailableSlots } from "../services/slots";
 
 export const internalRouter = Router();
 internalRouter.use(requireInternalKey);
@@ -120,10 +121,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   ]);
   const now = DateTime.now().setZone(clinic.timezone);
 
-  const [upcomingSlots] = await Promise.all([
-    findSessionSlots({ clinic, services, providers }).catch(() => []),
-    audit(null, { action: "CALL_STARTED", entity: "call", entityId: call.id, clinicId, meta: { direction: b.direction, purpose } }, AGENT),
-  ]);
+  await audit(null, { action: "CALL_STARTED", entity: "call", entityId: call.id, clinicId, meta: { direction: b.direction, purpose } }, AGENT);
 
   res.json({
     callId: call.id,
@@ -138,7 +136,6 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     },
     services: services.map((s) => ({ id: s.id, name: s.name, durationMin: s.durationMin, description: s.description })),
     providers: providers.map((p) => ({ id: p.id, name: p.name, title: p.title })),
-    upcomingSlots,
     // Inbound: caller ID can be spoofed, so the agent only learns whether the number is known.
     // Details come from find_my_appointments after the caller gives their first name.
     // Outbound: we dialed a number on file; the agent confirms it is talking to this person first.
@@ -191,6 +188,94 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
     audit(null, { action: `AI_${action}`, entity: "call", entityId: entityId ?? call.id, clinicId: clinic.id }, AGENT);
 
   switch (name) {
+    case "get_available_slots": {
+      const a = z.object({ date: z.string().optional() }).parse(args);
+      const cleanDate = a.date && /^\d{4}-\d{2}-\d{2}/.test(a.date.trim()) ? a.date.trim().slice(0, 10) : undefined;
+      return res.json(await getAvailableSlots(clinic.id, { date: cleanDate }));
+    }
+
+    case "book_slot": {
+      const a = z.object({
+        slot_id: z.string().min(1),
+        patient_name: z.string().min(1).max(120),
+        phone: z.string().optional(),
+        reason: z.string().max(200).optional(),
+        smsConsent: z.boolean().optional(),
+        callConsent: z.boolean().optional(),
+        dateOfBirth: z.string().max(40).optional(),
+        insurance: z.string().max(200).optional(),
+      }).parse(args);
+      const cleanName = a.patient_name.trim();
+      if (!cleanName || cleanName.length < 2 || /^(patient|caller|unknown|guest|user|me|myself|n\/a|na|none|somebody)$/i.test(cleanName)) {
+        return res.json({ ok: false, error: "Ask the caller for the patient's real full name for this appointment first." });
+      }
+      const bookPhone = normalizeUsPhone(a.phone) ?? phone;
+      if (a.dateOfBirth && !normalizeDob(a.dateOfBirth)) {
+        return res.json({ ok: false, error: "That date of birth didn't sound right. Ask again for month, day and year." });
+      }
+      if (!bookPhone) {
+        return res.json({ ok: false, error: "Need a phone number for the appointment. Ask the caller for their 10 digit number." });
+      }
+      const nameParts = cleanName.split(/\s+/);
+      const firstName = nameParts[0] || "Patient";
+      const lastName = nameParts.slice(1).join(" ") || undefined;
+      const onFile = await db.query.patients.findFirst({
+        where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, bookPhone)),
+      });
+      const mayEdit = !onFile || call.verifiedPatientId === onFile.id;
+      const booked = await bookSlot({
+        clinicId: clinic.id,
+        clinic,
+        slotId: a.slot_id,
+        patientPhone: bookPhone,
+        patientName: cleanName,
+        firstName: !onFile ? firstName : undefined,
+        lastName: !onFile ? lastName : undefined,
+        reason: a.reason,
+        smsConsent: mayEdit || !onFile ? (a.smsConsent ?? true) : (onFile?.smsConsent || a.smsConsent === true),
+        callConsent: a.callConsent === true && mayEdit ? true : undefined,
+        dateOfBirth: a.dateOfBirth,
+        insurance: mayEdit ? a.insurance : undefined,
+        source: call.direction === "INBOUND" ? "AI_CALL" : "AI_OUTBOUND",
+      });
+      if (!booked.ok) {
+        return res.json({
+          ok: false,
+          error: booked.error,
+          message: booked.message,
+          alternatives: booked.alternatives,
+        });
+      }
+      const { appointment: appt, when, slot: bookedSlotView } = booked;
+      const [, openLead, patientRow] = await Promise.all([
+        db.update(schema.calls).set({ patientId: appt.patientId, outcome: "BOOKED", appointmentId: appt.id }).where(eq(schema.calls.id, call.id)),
+        openLeadForPhone(clinic.id, bookPhone),
+        onFile ? Promise.resolve(onFile) : db.query.patients.findFirst({ where: eq(schema.patients.id, appt.patientId) }),
+        log("BOOKED", appt.id),
+      ]);
+      if (openLead) {
+        await Promise.all([
+          ["NEW", "CONTACTED"].includes(openLead.status) ? setStage(openLead, "APPT", "AI receptionist") : Promise.resolve(),
+          logActivity(openLead, "APPT", `AI booked an appointment for ${when}.`, "AI receptionist"),
+        ]);
+      } else if (patientRow?.isNew) {
+        await createLead({
+          clinicId: clinic.id, clinic, phone: bookPhone, patientId: patientRow.id, name: a.patient_name.trim(),
+          interest: a.reason ?? "New patient visit", source: call.direction === "INBOUND" ? "AI call" : "AI outbound", stage: "APPT",
+          tags: ["New patient"], actor: "AI receptionist", activity: { type: "APPT", text: `AI booked an appointment for ${when}.` },
+        });
+      }
+      return res.json({
+        ok: true,
+        appointmentId: appt.id,
+        slot_id: bookedSlotView.slot_id,
+        date: bookedSlotView.date,
+        time: bookedSlotView.time,
+        when,
+        smsSent: !appConfig.dryRun && clinic.smsEnabled,
+      });
+    }
+
     case "check_availability": {
       const a = z.object({
         date: z.string().optional(),
@@ -378,11 +463,38 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
     }
 
     case "reschedule_appointment": {
-      const a = z.object({ appointmentId: z.string(), newStartAt: z.string() }).parse(args);
+      const a = z.object({
+        appointmentId: z.string(),
+        slot_id: z.string().optional(),
+        newStartAt: z.string().optional(),
+      }).parse(args);
+      if (!a.slot_id && !a.newStartAt) {
+        return res.json({ ok: false, error: "Pick a slot from get_available_slots first." });
+      }
       const old = await ownedAppointment(call, clinic.id, phone, a.appointmentId);
+      if (a.slot_id) {
+        const booked = await bookSlot({
+          clinicId: clinic.id,
+          clinic,
+          slotId: a.slot_id,
+          patientPhone: old.patient.phone,
+          patientName: old.patientName ?? undefined,
+          serviceId: old.serviceId,
+          providerId: old.providerId,
+          reason: old.reason ?? undefined,
+          rescheduledFromId: old.id,
+          source: call.direction === "INBOUND" ? "AI_CALL" : "AI_OUTBOUND",
+        });
+        if (!booked.ok) {
+          return res.json({ ok: false, error: booked.error, message: booked.message, alternatives: booked.alternatives });
+        }
+        await setOutcome(call.id, "RESCHEDULED", booked.appointment.id);
+        await log("RESCHEDULED", booked.appointment.id);
+        return res.json({ ok: true, appointmentId: booked.appointment.id, slot_id: booked.slot.slot_id, when: booked.when });
+      }
       try {
         const appt = await bookAppointment({
-          clinicId: clinic.id, patientPhone: old.patient.phone, startAt: a.newStartAt, serviceId: old.serviceId,
+          clinicId: clinic.id, patientPhone: old.patient.phone, startAt: a.newStartAt!, serviceId: old.serviceId,
           providerId: old.providerId, reason: old.reason ?? undefined, rescheduledFromId: old.id,
           source: call.direction === "INBOUND" ? "AI_CALL" : "AI_OUTBOUND",
         });
