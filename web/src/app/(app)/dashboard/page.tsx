@@ -62,7 +62,7 @@ export default function Dashboard() {
                 {upcoming.map((a: any) => (
                   <tr key={a.id} className="clickable" onClick={() => router.push(`/patients/${a.patient.id}`)}>
                     <td style={{ whiteSpace: "nowrap" }}>{fmtDateTime(a.startAt, clinic.timezone)}</td>
-                    <td>{patientName(a.patient)}{a.patient.isNew && <span className="badge" style={{ marginLeft: 6 }}>new</span>}</td>
+                    <td>{a.patientName || patientName(a.patient)}{a.patient.isNew && <span className="badge" style={{ marginLeft: 6 }}>new</span>}</td>
                     <td className="muted">{a.service?.name ?? a.reason ?? ""}</td>
                     <td><Badge value={a.status} /></td>
                   </tr>

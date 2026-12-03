@@ -14,9 +14,14 @@ const str = (description?: string) => (description ? { type: "string", descripti
 export const TOOLS = {
   get_available_slots: def(
     "get_available_slots",
-    "Check open appointment slots in the clinic's live database for a given date (or upcoming days if omitted). ALWAYS call this first before offering any times. Never invent times.",
+    "Check open appointment slots in the clinic's live database for a given date and/or part of day (or upcoming days if omitted). ALWAYS call this first before offering any times. Never invent times.",
     {
       date: str("Day in YYYY-MM-DD (clinic local). Omit to check upcoming days."),
+      partOfDay: {
+        type: "string",
+        enum: ["morning", "afternoon", "evening", "any"],
+        description: "Filter by morning (before 12 PM), afternoon (12 PM-5 PM), evening (5 PM+), or any.",
+      },
     },
   ),
   book_slot: def(
@@ -27,6 +32,9 @@ export const TOOLS = {
       patient_name: str("Caller's full name (or first name)."),
       phone: str("Caller's 10-digit phone number if different from caller ID or spoken aloud."),
       reason: str("Short reason for visit, e.g. 'cleaning', 'tooth pain', 'check-up'."),
+      smsConsent: { type: "boolean", description: "True if caller agreed to text appointment reminders." },
+      callConsent: { type: "boolean", description: "True if caller agreed to automated follow-up calls." },
+      insurance: str("Insurance carrier / plan if the caller mentioned it."),
     },
     ["slot_id", "patient_name"],
   ),
@@ -48,6 +56,11 @@ export const TOOLS = {
   }, ["interest"]),
   save_feedback: def("save_feedback", "Save the patient's rating (1-5) and comment about their visit.",
     { rating: { type: "integer", minimum: 1, maximum: 5 }, comment: str() }),
+  save_patient_note: def("save_patient_note", "Save non-medical scheduling preferences, insurance, or follow-up notes shared by the caller so future calls remember them.", {
+    note: str("Short note or follow-up detail, e.g. 'prefers Dr. Lopez', 'wants financing info'."),
+    preferredTime: str("Caller's time/day preference if stated, e.g. 'Friday afternoons'."),
+    insurance: str("Insurance carrier/plan mentioned by caller, e.g. 'Cigna PPO'."),
+  }),
   transfer_to_staff: def("transfer_to_staff", "Transfer the caller to a human at the clinic. Tell the caller you're transferring them first.", { reason: str() }),
   end_call: def("end_call", "Hang up after you have said goodbye."),
 } as const;
@@ -57,11 +70,11 @@ export type ToolName = keyof typeof TOOLS;
 /** Tools that just proxy to the API's /internal/tools/:name */
 export const API_TOOLS = new Set<ToolName>([
   "get_available_slots", "book_slot", "verify_caller", "find_my_appointments", "save_date_of_birth",
-  "reschedule_appointment", "cancel_appointment", "confirm_appointment", "save_inquiry", "save_feedback", "opt_out_calls",
+  "reschedule_appointment", "cancel_appointment", "confirm_appointment", "save_inquiry", "save_feedback", "save_patient_note", "opt_out_calls",
 ]);
 
 export function toolsFor(purpose: string, canTransfer: boolean): ToolDef[] {
-  const common: ToolName[] = ["get_available_slots", "book_slot", "opt_out_calls", "end_call"];
+  const common: ToolName[] = ["get_available_slots", "book_slot", "save_patient_note", "opt_out_calls", "end_call"];
   let extra: ToolName[];
   if (purpose === "RECEPTION") {
     extra = ["verify_caller", "find_my_appointments", "save_date_of_birth", "reschedule_appointment", "cancel_appointment", "confirm_appointment", "save_inquiry"];

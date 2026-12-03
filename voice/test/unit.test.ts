@@ -162,3 +162,41 @@ test("speakerphone echo guard and question-reply backchannel handling", async ()
     "listening okay while AI is actively streaming is ignored",
   );
 });
+
+test("memory context and new booking/tool schemas are wired into prompts and tools", async () => {
+  const { buildPrompt } = await import("../src/prompts");
+  const { DEFAULT_DEMO_SESSION } = await import("../src/apiClient");
+  const { TOOLS, toolsFor } = await import("../src/tools");
+
+  assert.ok("partOfDay" in TOOLS.get_available_slots.function.parameters.properties);
+  assert.ok("smsConsent" in TOOLS.book_slot.function.parameters.properties);
+  assert.ok("insurance" in TOOLS.book_slot.function.parameters.properties);
+  assert.ok(toolsFor("RECEPTION", false).some((t) => t.function.name === "save_patient_note"));
+
+  const prev = process.env.DEMO_MODE;
+  try {
+    process.env.DEMO_MODE = "0";
+    const p = buildPrompt({
+      ...DEFAULT_DEMO_SESSION,
+      memory: {
+        priorCallsCount: 2,
+        lastCallOutcome: "LEAD",
+        openInquiry: {
+          stage: "NEW",
+          stageLabel: "New inquiry",
+          interest: "Invisalign consult",
+          tags: ["Invisalign"],
+          recentNotes: ["Asked about monthly payments"],
+        },
+        hasNeedsReschedule: true,
+      },
+    });
+    assert.match(p, /Previous context memory/);
+    assert.match(p, /Invisalign consult/);
+    assert.match(p, /Asked about monthly payments/);
+    assert.match(p, /needs reschedule/i);
+  } finally {
+    if (prev === undefined) delete process.env.DEMO_MODE;
+    else process.env.DEMO_MODE = prev;
+  }
+});

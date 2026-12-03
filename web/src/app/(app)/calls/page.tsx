@@ -6,7 +6,14 @@ import FilterBar, { useFilters } from "@/components/FilterBar";
 import { Badge, ErrorBox, Loading, useApi } from "@/components/ui";
 
 const PURPOSE: Record<string, string> = { RECEPTION: "Reception", NO_SHOW_REBOOK: "No-show rebook", FEEDBACK: "Feedback" };
-const OUTCOMES = ["BOOKED", "RESCHEDULED", "CANCELLED", "LEAD", "TRANSFERRED", "FEEDBACK", "INFO", "NO_ANSWER"];
+const OUTCOMES = ["BOOKED", "REBOOKED", "RESCHEDULED", "CANCELLED", "LEAD", "TRANSFERRED", "FEEDBACK", "INFO", "NO_ANSWER"];
+
+function resultLabel(c: any): string {
+  if (!c.outcome) return "—";
+  if (c.outcome === "FEEDBACK" && c.feedbackRating) return `feedback ${c.feedbackRating}/5`;
+  if (c.outcome === "LEAD") return "inquiry";
+  return c.outcome.replace(/_/g, " ").toLowerCase();
+}
 
 export default function Calls() {
   const router = useRouter();
@@ -40,9 +47,9 @@ export default function Calls() {
                 <tr key={c.id} className="clickable" onClick={() => router.push(`/calls/${c.id}`)}>
                   <td>{fmtDateTime(c.startedAt)}</td>
                   <td><Badge value={c.direction} label={c.direction === "INBOUND" ? "incoming" : "outbound"} /></td>
-                  <td>{c.patient ? patientName(c.patient) : fmtPhone(c.direction === "INBOUND" ? c.fromNumber : c.toNumber)}</td>
+                  <td>{c.callerName || (c.patient ? patientName(c.patient) : fmtPhone(c.direction === "INBOUND" ? c.fromNumber : c.toNumber))}</td>
                   <td>{PURPOSE[c.purpose]}</td>
-                  <td>{c.outcome ? <span className="badge">{c.outcome.toLowerCase()}</span> : "—"}</td>
+                  <td>{c.outcome ? <Badge value={c.outcome} label={resultLabel(c)} /> : "—"}</td>
                   <td className="muted">{c.durationSec ? `${Math.floor(c.durationSec / 60)}:${String(c.durationSec % 60).padStart(2, "0")}` : "—"}</td>
                 </tr>
               ))}

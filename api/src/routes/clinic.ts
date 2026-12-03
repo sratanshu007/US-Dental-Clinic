@@ -328,6 +328,7 @@ clinicRouter.get("/patients/:id", ah(async (req, res) => {
       appointments: { with: { provider: true, service: true }, orderBy: desc(schema.appointments.startAt), limit: 50 },
       feedback: { orderBy: desc(schema.feedback.createdAt), limit: 20 },
       calls: { orderBy: desc(schema.calls.startedAt), limit: 20 },
+      leads: { orderBy: desc(schema.leads.createdAt), limit: 5 },
     },
   });
   if (!p) throw notFound();
@@ -337,7 +338,11 @@ clinicRouter.get("/patients/:id", ah(async (req, res) => {
     notes: decrypt(p.notesEnc),
     appointments: p.appointments.map(apptView),
     feedback: p.feedback.map((f) => ({ id: f.id, rating: f.rating, comment: decrypt(f.commentEnc), channel: f.channel, createdAt: f.createdAt })),
-    calls: p.calls.map((c) => ({ id: c.id, direction: c.direction, purpose: c.purpose, outcome: c.outcome, startedAt: c.startedAt, durationSec: c.durationSec })),
+    calls: p.calls.map((c) => ({
+      id: c.id, direction: c.direction, purpose: c.purpose, outcome: c.outcome,
+      startedAt: c.startedAt, durationSec: c.durationSec, summary: decrypt(c.summaryEnc),
+    })),
+    leads: p.leads.map((l) => ({ id: l.id, name: l.name, interest: l.interest, status: l.status, value: l.value, tags: l.tags })),
   });
 }));
 
@@ -402,34 +407,83 @@ clinicRouter.get("/calls", ah(async (req, res) => {
       f.from ? gte(C.startedAt, DateTime.fromISO(f.from, { zone: clinic.timezone }).startOf("day").toJSDate()) : undefined,
       f.to ? lt(C.startedAt, DateTime.fromISO(f.to, { zone: clinic.timezone }).endOf("day").toJSDate()) : undefined,
     ),
-    with: { patient: true },
+    with: { patient: true, appointment: true },
     orderBy: desc(C.startedAt),
     limit: 500,
   });
+
+  const feedbackCallPatients = Array.from(new Set(rows.filter((r) => r.patientId && (r.outcome === "FEEDBACK" || r.purpose === "FEEDBACK")).map((r) => r.patientId!)));
+  const feedbacks = feedbackCallPatients.length
+    ? await db.query.feedback.findMany({
+        where: and(eq(schema.feedback.clinicId, clinicId), inArray(schema.feedback.patientId, feedbackCallPatients), eq(schema.feedback.channel, "CALL")),
+        orderBy: desc(schema.feedback.createdAt),
+      })
+    : [];
+
+  const ratingForCall = (c: (typeof rows)[number]): number | null => {
+    if (c.outcome !== "FEEDBACK" && c.purpose !== "FEEDBACK") return null;
+    const match = feedbacks.find((fb) =>
+      (c.appointmentId && fb.appointmentId === c.appointmentId) ||
+      (c.patientId && fb.patientId === c.patientId && Math.abs(fb.createdAt.getTime() - c.startedAt.getTime()) < 3600_000),
+    );
+    return match?.rating ?? null;
+  };
+
   const term = f.q?.trim().toLowerCase();
   if (term) {
     const digits = term.replace(/\D/g, "");
-    rows = rows.filter((c) => [c.patient?.firstName, c.patient?.lastName].filter(Boolean).join(" ").toLowerCase().includes(term) ||
+    rows = rows.filter((c) =>
+      [c.appointment?.patientName, c.patient?.firstName, c.patient?.lastName].filter(Boolean).join(" ").toLowerCase().includes(term) ||
       (digits.length >= 3 && (c.fromNumber.includes(digits) || c.toNumber.includes(digits))));
   }
-  res.json(rows.map((c) => ({
-    id: c.id, direction: c.direction, purpose: c.purpose, fromNumber: c.fromNumber, toNumber: c.toNumber, startedAt: c.startedAt,
-    durationSec: c.durationSec, outcome: c.outcome,
-    patient: c.patient ? { id: c.patient.id, firstName: c.patient.firstName, lastName: c.patient.lastName } : null,
-  })));
+  res.json(rows.map((c) => {
+    const pName = c.patient ? [c.patient.firstName, c.patient.lastName].filter(Boolean).join(" ").trim() : "";
+    const callerName = c.appointment?.patientName?.trim() || pName || null;
+    return {
+      id: c.id, direction: c.direction, purpose: c.purpose, fromNumber: c.fromNumber, toNumber: c.toNumber, startedAt: c.startedAt,
+      durationSec: c.durationSec, outcome: c.outcome, callerName, feedbackRating: ratingForCall(c),
+      patient: c.patient ? { id: c.patient.id, firstName: c.patient.firstName, lastName: c.patient.lastName } : null,
+    };
+  }));
 }));
 
 clinicRouter.get("/calls/:id", ah(async (req, res) => {
   const clinicId = clinicScope(req);
   const c = await db.query.calls.findFirst({
     where: and(eq(schema.calls.id, req.params.id), eq(schema.calls.clinicId, clinicId)),
-    with: { patient: true },
+    with: { patient: true, appointment: { with: { service: true, provider: true } } },
   });
   if (!c) throw notFound();
+  let feedbackRating: number | null = null;
+  if (c.patientId && (c.outcome === "FEEDBACK" || c.purpose === "FEEDBACK")) {
+    const fb = await db.query.feedback.findFirst({
+      where: and(
+        eq(schema.feedback.clinicId, clinicId),
+        eq(schema.feedback.patientId, c.patientId),
+        eq(schema.feedback.channel, "CALL"),
+        c.appointmentId ? eq(schema.feedback.appointmentId, c.appointmentId) : undefined,
+      ),
+      orderBy: desc(schema.feedback.createdAt),
+    });
+    feedbackRating = fb?.rating ?? null;
+  }
+  const pName = c.patient ? [c.patient.firstName, c.patient.lastName].filter(Boolean).join(" ").trim() : "";
+  const callerName = c.appointment?.patientName?.trim() || pName || null;
   await audit(req, { action: "VIEW_CALL", entity: "call", entityId: c.id, clinicId });
   res.json({
     id: c.id, direction: c.direction, purpose: c.purpose, fromNumber: c.fromNumber, toNumber: c.toNumber, startedAt: c.startedAt,
     endedAt: c.endedAt, durationSec: c.durationSec, outcome: c.outcome, appointmentId: c.appointmentId,
+    callerName, feedbackRating,
+    appointment: c.appointment
+      ? {
+          id: c.appointment.id,
+          startAt: c.appointment.startAt,
+          status: c.appointment.status,
+          patientName: c.appointment.patientName ?? null,
+          service: c.appointment.service?.name ?? null,
+          provider: c.appointment.provider?.name ?? null,
+        }
+      : null,
     summary: decrypt(c.summaryEnc), transcript: decrypt(c.transcriptEnc),
     patient: c.patient ? patientView(c.patient) : null,
   });

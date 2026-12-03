@@ -100,9 +100,11 @@ button.link { border: none; background: none; color: var(--brand); padding: 0; }
 .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--gray-soft); color: var(--muted); }
 .badge.BOOKED, .badge.NEW, .badge.INBOUND { background: var(--blue-soft); color: var(--blue); }
 .badge.CONFIRMED, .badge.CONTACTED { background: var(--brand-soft); color: var(--brand); }
-.badge.SHOWED, .badge.BOOKED_LEAD, .badge.DONE { background: var(--green-soft); color: var(--green); }
+.badge.SHOWED, .badge.BOOKED_LEAD, .badge.DONE, .badge.REBOOKED { background: var(--green-soft); color: var(--green); }
 .badge.NO_SHOW, .badge.LOST, .badge.FAILED { background: var(--red-soft); color: var(--red); }
-.badge.CANCELLED, .badge.RESCHEDULED { background: var(--amber-soft); color: var(--amber); }
+.badge.CANCELLED, .badge.RESCHEDULED, .badge.TRANSFERRED { background: var(--amber-soft); color: var(--amber); }
+.badge.LEAD { background: #f1ebff; color: #6d28d9; }
+.badge.FEEDBACK { background: var(--brand-soft); color: var(--brand); }
 .badge.NEEDS_RESCHEDULE { background: var(--red-soft); color: var(--red); border: 1px solid #f5c6c1; }
 .badge.AVAILABLE { background: var(--green-soft); color: var(--green); }
 .badge.FULL { background: var(--amber-soft); color: var(--amber); }
@@ -124,7 +126,61 @@ button.link { border: none; background: none; color: var(--brand); padding: 0; }
 .bar .seg-show { background: #3fae6a; }
 .bar .seg-no { background: #e5484d; }
 .bar .lbl { font-size: 11px; color: var(--muted); }
-.transcript { white-space: pre-wrap; background: #fafbfc; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font-size: 13px; max-height: 420px; overflow: auto; }
+.transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #fafbfc;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px;
+  font-size: 13px;
+  max-height: 520px;
+  overflow: auto;
+}
+.msg {
+  display: flex;
+  width: 100%;
+}
+.msg .bubble {
+  padding: 8px 13px;
+  border-radius: 14px;
+  max-width: 82%;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.msg.ai {
+  justify-content: flex-start;
+}
+.msg.ai .bubble {
+  background: var(--brand-soft);
+  color: #0b4f49;
+  border: 1px solid #cce7e2;
+  border-bottom-left-radius: 4px;
+}
+.msg.caller {
+  justify-content: flex-end;
+}
+.msg.caller .bubble {
+  background: #ffffff;
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-bottom-right-radius: 4px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
+}
+.msg.tool, .msg.context {
+  justify-content: flex-start;
+}
+.msg.tool .bubble, .msg.context .bubble {
+  background: none;
+  border: none;
+  color: var(--muted);
+  font-size: 12px;
+  font-style: italic;
+  padding: 2px 4px;
+  max-width: 100%;
+}
 .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
 .login { width: 100%; max-width: 380px; }
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }

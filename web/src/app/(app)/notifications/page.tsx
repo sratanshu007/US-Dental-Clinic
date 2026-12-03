@@ -8,9 +8,9 @@ import { ErrorBox, Loading, useApi } from "@/components/ui";
 
 const TYPES: [string, string][] = [
   ["NEW_BOOKING", "Bookings"], ["NEW_LEAD", "New inquiries"], ["TASKS", "Follow-ups"], ["DAILY_REPORT", "Daily reports"],
-  ["FEEDBACK", "Feedback"], ["NO_SHOW", "No-shows"], ["CANCELLED", "Cancellations"], ["TRANSFER", "Transfers"], ["SMS", "Texts"],
+  ["FEEDBACK", "Feedback"], ["NO_SHOW", "No-shows"], ["CANCELLED", "Cancellations"], ["SLOT_DELETED", "Slots"], ["TRANSFER", "Transfers"], ["SMS", "Texts"],
 ];
-const linkFor = (l: string) => (l.startsWith("/appointments/") ? "/appointments" : l.startsWith("/reports") ? l : l.split("?")[0]);
+const linkFor = (l: string) => (l.startsWith("/appointments/") ? "/appointments" : l);
 
 export default function Notifications() {
   const f = useFilters();

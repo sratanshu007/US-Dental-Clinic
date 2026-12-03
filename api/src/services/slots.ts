@@ -587,9 +587,17 @@ export async function deleteSlot(
   return { deleted: true, affectedAppointments: outcome.affectedCount };
 }
 
+function matchesPartOfDay(hhmm: string, partOfDay?: "morning" | "afternoon" | "evening" | "any"): boolean {
+  if (!partOfDay || partOfDay === "any") return true;
+  const hour = Number(hhmm.slice(0, 2));
+  if (partOfDay === "morning") return hour < 12;
+  if (partOfDay === "afternoon") return hour >= 12 && hour < 17;
+  return hour >= 17;
+}
+
 async function queryAvailableSlots(
   clinic: Clinic,
-  opts: { date?: string; limit?: number; excludeSlotId?: string; preferDate?: string; now?: Date },
+  opts: { date?: string; partOfDay?: "morning" | "afternoon" | "evening" | "any"; limit?: number; excludeSlotId?: string; preferDate?: string; now?: Date },
   q: Q = db,
 ): Promise<{ slots: AvailableSlotItem[]; otherDates: string[] }> {
   const tz = clinic.timezone;
@@ -619,8 +627,9 @@ async function queryAvailableSlots(
   const openFuture = allSlots.filter(
     (s) => s.isOpen && !s.isPast && s.left > 0 && s.id !== opts.excludeSlotId,
   );
+  const openMatchingPart = openFuture.filter((s) => matchesPartOfDay(s.time, opts.partOfDay));
 
-  const matching = opts.date ? openFuture.filter((s) => s.date === opts.date) : openFuture;
+  const matching = opts.date ? openMatchingPart.filter((s) => s.date === opts.date) : openMatchingPart;
 
   let ordered = matching;
   if (!opts.date && opts.preferDate) {
@@ -652,10 +661,11 @@ async function queryAvailableSlots(
  */
 export async function getAvailableSlots(
   clinicId: string,
-  opts?: { date?: string; limit?: number },
+  opts?: { date?: string; partOfDay?: "morning" | "afternoon" | "evening" | "any"; limit?: number },
 ): Promise<{
   ok: true;
   date: string | null;
+  partOfDay: string;
   timezone: string;
   slots: AvailableSlotItem[];
   otherDates: string[];
@@ -665,34 +675,48 @@ export async function getAvailableSlots(
   const clinic = await getClinic(clinicId);
   const tz = clinic.timezone;
   const cleanDate = opts?.date?.trim() ? normalizeDateISO(opts.date, tz) : undefined;
+  const partOfDay = opts?.partOfDay ?? "any";
   const limit = opts?.limit ?? (cleanDate ? undefined : 12);
   const { slots, otherDates } = await queryAvailableSlots(clinic, {
     date: cleanDate,
+    partOfDay,
     limit,
   });
 
-  if (cleanDate && slots.length === 0) {
-    const nextRes = await queryAvailableSlots(clinic, { limit: 3 });
+  if (slots.length === 0) {
+    const altPartRes = partOfDay !== "any"
+      ? await queryAvailableSlots(clinic, { partOfDay, limit: 3 })
+      : { slots: [], otherDates: [] };
+    const nextRes = altPartRes.slots.length > 0
+      ? altPartRes
+      : await queryAvailableSlots(clinic, { date: cleanDate, limit: 3 });
+    const fallbackAll = nextRes.slots.length > 0
+      ? nextRes
+      : await queryAvailableSlots(clinic, { limit: 3 });
+
     return {
       ok: true,
-      date: cleanDate,
+      date: cleanDate ?? null,
+      partOfDay,
       timezone: tz,
       slots: [],
-      otherDates: nextRes.otherDates.length ? nextRes.otherDates : otherDates,
-      other_day_slots: nextRes.slots,
-      message: nextRes.slots.length
-        ? `No open slots left on ${cleanDate}. Upcoming open slots on other days are listed in other_day_slots.`
-        : `No open slots are available on ${cleanDate} or upcoming days right now.`,
+      otherDates: fallbackAll.otherDates.length ? fallbackAll.otherDates : otherDates,
+      other_day_slots: fallbackAll.slots,
+      message: fallbackAll.slots.length
+        ? cleanDate
+          ? `No ${partOfDay !== "any" ? `${partOfDay} ` : ""}open slots left on ${cleanDate}. Alternative upcoming open slots are listed in other_day_slots.`
+          : `No ${partOfDay} slots available right now. Upcoming open slots at other times are listed in other_day_slots.`
+        : `No open slots are available${cleanDate ? ` on ${cleanDate}` : ""} or upcoming days right now.`,
     };
   }
 
   return {
     ok: true,
     date: cleanDate ?? null,
+    partOfDay,
     timezone: tz,
     slots,
     otherDates,
-    ...(slots.length === 0 ? { message: "No open slots are currently available in the schedule." } : {}),
   };
 }
 
@@ -714,6 +738,7 @@ export interface BookSlotInput {
   dateOfBirth?: string;
   insurance?: string;
   rescheduledFromId?: string;
+  keepRescheduledStatus?: boolean;
   override?: boolean;
 }
 
@@ -809,15 +834,17 @@ export async function bookSlot(input: BookSlotInput): Promise<SlotBookResult> {
     );
 
     if (input.rescheduledFromId) {
-      await tx
-        .update(schema.appointments)
-        .set({ status: "RESCHEDULED", statusChangedAt: new Date() })
-        .where(
-          and(
-            eq(schema.appointments.id, input.rescheduledFromId),
-            eq(schema.appointments.clinicId, clinic.id),
-          ),
-        );
+      if (!input.keepRescheduledStatus) {
+        await tx
+          .update(schema.appointments)
+          .set({ status: "RESCHEDULED", statusChangedAt: new Date() })
+          .where(
+            and(
+              eq(schema.appointments.id, input.rescheduledFromId),
+              eq(schema.appointments.clinicId, clinic.id),
+            ),
+          );
+      }
       await cancelOpenTasks(input.rescheduledFromId, tx);
     }
 
@@ -871,12 +898,18 @@ export async function bookSlot(input: BookSlotInput): Promise<SlotBookResult> {
     ),
   ];
   if (input.source !== "STAFF") {
+    const title = input.rescheduledFromId
+      ? (input.keepRescheduledStatus ? "No-show appointment rebooked" : "Appointment rescheduled")
+      : "New appointment booked";
+    const body = input.rescheduledFromId
+      ? `${input.keepRescheduledStatus ? "Rebooked" : "Rescheduled"} by AI for ${txResult.when}. Open the app for details.`
+      : `Booked by AI for ${txResult.when}. Open the app for details.`;
     sideEffects.push(
       notifyClinic(
         clinic.id,
         "NEW_BOOKING",
-        input.rescheduledFromId ? "Appointment rescheduled" : "New appointment booked",
-        `${input.rescheduledFromId ? "Rescheduled" : "Booked"} by AI for ${txResult.when}. Open the app for details.`,
+        title,
+        body,
         `/appointments/${txResult.appointment.id}`,
       ),
     );

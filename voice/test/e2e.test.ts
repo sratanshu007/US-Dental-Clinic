@@ -19,6 +19,7 @@ const mock = {
   transfers: [] as string[],
   summaries: 0,
   userTurns: [] as string[],
+  endedPayloads: [] as Array<Record<string, any>>,
   ttsSockets: 0,
   llmDelayMs: 0,
 };
@@ -102,6 +103,10 @@ before(async () => {
           when: "Thursday, December 3 at 10:00 AM",
           smsSent: false,
         }));
+      }
+      if (/^\/internal\/calls\/[^/]+\/end$/.test(req.url ?? "")) {
+        mock.endedPayloads.push(body);
+        return res.end(JSON.stringify({ ok: true }));
       }
       return res.end(JSON.stringify({ ok: true }));
     });
@@ -291,6 +296,14 @@ test("full call: instant greeting, fast replies, human turn-taking, booking, goo
   sttSay("Great, bye!");
   await until(() => mock.hangups.some((u) => u.includes(callUuid)), 8000, "Plivo hangup after goodbye");
   await until(() => mock.summaries > 0, 8000, "call summary");
+  if (mockApiSrv) {
+    await until(() => mock.endedPayloads.length > 0, 4000, "calls/end payload");
+    const tr = String(mock.endedPayloads[0].transcript ?? "");
+    assert.match(tr, /AI: /);
+    assert.match(tr, /Caller: /);
+    assert.match(tr, /Tool: get_available_slots/);
+    assert.match(tr, /Tool: book_slot/);
+  }
   ws.close();
   console.log(`# timing: greeting ${greetMs} ms after connect; reply ${firstReplyMs} ms after caller stopped (600 ms LLM); "Mm-hmm" after ${ackMs} ms (1.6 s LLM)`);
   assert.ok(greetMs < 1500, `greeting took ${greetMs} ms`);

@@ -102,6 +102,7 @@ after(async () => {
       await db.delete(schema.crmActivities).where(inArray(schema.crmActivities.clinicId, ids));
       await db.delete(schema.crmTasks).where(inArray(schema.crmTasks.clinicId, ids));
       await db.delete(schema.leads).where(inArray(schema.leads.clinicId, ids));
+      await db.delete(schema.feedback).where(inArray(schema.feedback.clinicId, ids));
       await db.delete(schema.calls).where(inArray(schema.calls.clinicId, ids));
       await db.delete(schema.appointments).where(inArray(schema.appointments.clinicId, ids));
       await db.delete(schema.slots).where(inArray(schema.slots.clinicId, ids));
@@ -411,5 +412,133 @@ test("booking for another patient from same phone keeps separate appointment nam
     row.bookings.map((b: any) => b.patientName),
     ["Ratan Shukla", "Priya Sharma"],
   );
+});
+
+test("partOfDay filter, cross-call memory, inquiry linking, no-show rebook, and feedback rating", async () => {
+  // 1. partOfDay filters afternoon slots vs morning slots
+  const mornSlot = await apiA("POST", "/api/slots", { date: secondDate, time: "09:15", capacity: 1 });
+  const aftSlot = await apiA("POST", "/api/slots", { date: secondDate, time: "14:15", capacity: 2 });
+  assert.equal(mornSlot.status, 201);
+  assert.equal(aftSlot.status, 201);
+
+  const phone = `+1210558${rand4()}`;
+  const c1 = await internal("/calls/start", { direction: "INBOUND", from: phone, to: clinicANum });
+  assert.equal(c1.status, 200);
+
+  const aftRes = await internal("/tools/get_available_slots", {
+    callId: c1.json.callId,
+    args: { date: secondDate, partOfDay: "afternoon" },
+  });
+  assert.equal(aftRes.json.ok, true);
+  assert.ok(aftRes.json.slots.some((s: any) => s.time === "14:15"), "returns afternoon slot");
+  assert.ok(aftRes.json.slots.every((s: any) => Number(s.time.slice(0, 2)) >= 12), "excludes morning slots");
+
+  // 2. Price shopper saves inquiry -> links call.patientId + CRM metadata + appears in /api/calls
+  const inq = await internal("/tools/save_inquiry", {
+    callId: c1.json.callId,
+    args: { name: "Alicia Moreno", interest: "Invisalign consultation pricing" },
+  });
+  assert.equal(inq.json.ok, true);
+  await internal(`/calls/${c1.json.callId}/end`, {
+    transcript: "Context: Inbound call\nAI: Hello!\nCaller: How much is Invisalign?\nTool: save_inquiry → CRM lead + call-back task",
+    summary: "Caller asked about Invisalign consultation pricing.",
+    durationSec: 88,
+  });
+
+  const callsList = await apiA("GET", "/api/calls?q=Alicia");
+  assert.equal(callsList.status, 200);
+  const c1Row = callsList.json.find((c: any) => c.id === c1.json.callId);
+  assert.ok(c1Row, "inquiry call searchable by caller name");
+  assert.equal(c1Row.callerName, "Alicia Moreno");
+
+  const leadsRes = await apiA("GET", "/api/crm/leads?q=Alicia");
+  assert.equal(leadsRes.json.leads[0].value, 4800);
+  assert.ok(leadsRes.json.leads[0].tags.includes("Invisalign"));
+
+  // 3. Second call from SAME phone receives non-PHI memory (never leaks firstName) & verify_caller unlocks full memory
+  const c2 = await internal("/calls/start", { direction: "INBOUND", from: phone, to: clinicANum });
+  assert.equal(c2.json.patient.firstName, undefined, "inbound call still hides firstName until verified");
+  assert.equal(c2.json.memory.priorCallsCount, 1);
+  assert.equal(c2.json.memory.openInquiry.interest, "Invisalign consultation pricing");
+  assert.equal(c2.json.memory.recentCalls, undefined, "call summaries gated behind verify_caller on inbound");
+
+  const ver = await internal("/tools/verify_caller", {
+    callId: c2.json.callId,
+    args: { firstName: "Alicia", lastName: "Moreno" },
+  });
+  assert.equal(ver.json.verified, true);
+  assert.equal(ver.json.memory.recentCalls.length, 1);
+  assert.match(ver.json.memory.recentCalls[0].summary, /Invisalign/);
+
+  const savedNote = await internal("/tools/save_patient_note", {
+    callId: c2.json.callId,
+    args: { note: "Prefers afternoon slots", insurance: "Cigna PPO" },
+  });
+  assert.equal(savedNote.json.ok, true);
+
+  // 4. Book afternoon slot, mark NO_SHOW, rebook via NO_SHOW_REBOOK -> keeps NO_SHOW & marks REBOOKED
+  const book1 = await internal("/tools/book_slot", {
+    callId: c2.json.callId,
+    args: { slot_id: aftSlot.json.id, patient_name: "Alicia Moreno", reason: "Invisalign", smsConsent: true, callConsent: true },
+  });
+  assert.equal(book1.json.ok, true);
+
+  // Direct DB mark NO_SHOW (simulates post-appointment time without waiting)
+  await apiA("PATCH", `/api/appointments/${book1.json.appointmentId}/status`, { status: "NO_SHOW" });
+  const pendingNoShowTask = await db.query.outboundTasks.findFirst({
+    where: and(eq(schema.outboundTasks.appointmentId, book1.json.appointmentId), eq(schema.outboundTasks.purpose, "NO_SHOW_REBOOK")),
+  });
+  assert.ok(pendingNoShowTask, "NO_SHOW triggers NO_SHOW_REBOOK outbound task");
+
+  const outCall = await internal("/calls/start", {
+    direction: "OUTBOUND",
+    from: clinicANum,
+    to: phone,
+    taskId: pendingNoShowTask!.id,
+  });
+  assert.equal(outCall.status, 200);
+  assert.equal(outCall.json.patient.firstName, "Alicia");
+  assert.match(outCall.json.memory.savedNotes, /Prefers afternoon slots/);
+  assert.equal(outCall.json.memory.insuranceOnFile, "Cigna PPO");
+
+  const rebook = await internal("/tools/book_slot", {
+    callId: outCall.json.callId,
+    args: { slot_id: mornSlot.json.id, patient_name: "Alicia Moreno" },
+  });
+  assert.equal(rebook.json.ok, true);
+  assert.equal(rebook.json.rebooked, true);
+
+  const missedAfter = await db.query.appointments.findFirst({ where: eq(schema.appointments.id, book1.json.appointmentId) });
+  assert.equal(missedAfter!.status, "NO_SHOW", "original missed appointment retains NO_SHOW status");
+  const outCallRow = await db.query.calls.findFirst({ where: eq(schema.calls.id, outCall.json.callId) });
+  assert.equal(outCallRow!.outcome, "REBOOKED");
+
+  // 5. Outbound feedback call saves rating & exposes feedbackRating on /api/calls & /api/calls/:id
+  await apiA("PATCH", `/api/appointments/${rebook.json.appointmentId}/status`, { status: "SHOWED" });
+  const fbTask = await db.query.outboundTasks.findFirst({
+    where: and(eq(schema.outboundTasks.appointmentId, rebook.json.appointmentId), eq(schema.outboundTasks.purpose, "FEEDBACK")),
+  });
+  assert.ok(fbTask, "SHOWED triggers FEEDBACK outbound task");
+
+  const fbCall = await internal("/calls/start", {
+    direction: "OUTBOUND",
+    from: clinicANum,
+    to: phone,
+    taskId: fbTask!.id,
+  });
+  await internal("/tools/save_feedback", {
+    callId: fbCall.json.callId,
+    args: { rating: 5, comment: "Super smooth!" },
+  });
+  await internal(`/calls/${fbCall.json.callId}/end`, {
+    transcript: "Context: Outbound feedback call\nAI: How was your visit?\nCaller: Five!\nTool: save_feedback(rating: 5) → saved",
+    summary: "Rated visit 5/5.",
+    durationSec: 45,
+  });
+
+  const fbCallDetail = await apiA("GET", `/api/calls/${fbCall.json.callId}`);
+  assert.equal(fbCallDetail.status, 200);
+  assert.equal(fbCallDetail.json.feedbackRating, 5);
+  assert.equal(fbCallDetail.json.callerName, "Alicia Moreno");
 });
 

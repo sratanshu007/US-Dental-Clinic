@@ -36,6 +36,58 @@ export interface CallInfo {
 export const TRANSFER_TARGETS = new Map<string, { number: string; callerId?: string; at: number }>();
 
 const MAX_TOOL_ROUNDS = 6;
+const FILLER_TOOLS = new Set<ToolName>([
+  "get_available_slots",
+  "book_slot",
+  "verify_caller",
+  "find_my_appointments",
+  "reschedule_appointment",
+  "cancel_appointment",
+]);
+
+interface TranscriptEvent {
+  kind: "context" | "tool" | "ai" | "caller";
+  text: string;
+}
+
+function formatToolTranscript(name: ToolName, args: Record<string, unknown>, result: Record<string, any>): string | null {
+  switch (name) {
+    case "get_available_slots": {
+      const part = args.partOfDay && args.partOfDay !== "any" ? String(args.partOfDay) : null;
+      const scope = [args.date ? String(args.date) : null, part].filter(Boolean).join(", ") || "upcoming";
+      const count = Array.isArray(result.slots) ? result.slots.length : 0;
+      return `get_available_slots(${scope}) → ${count} open ${count === 1 ? "time" : "times"}`;
+    }
+    case "book_slot":
+      return `book_slot → ${result.ok ? `${result.rebooked ? "rebooked" : "confirmed"}${result.when ? ` · ${result.when}` : ""}` : String(result.error ?? "unavailable")}`;
+    case "verify_caller":
+      return `verify_caller → ${result.verified ? "verified" : result.needs ? `needs ${result.needs}` : "not verified"}`;
+    case "find_my_appointments":
+      return `find_my_appointments → ${Array.isArray(result.appointments) ? result.appointments.length : 0} found`;
+    case "reschedule_appointment":
+      return `reschedule_appointment → ${result.ok ? `moved${result.when ? ` · ${result.when}` : ""}` : String(result.error ?? "failed")}`;
+    case "cancel_appointment":
+      return `cancel_appointment → ${result.ok ? "cancelled" : "failed"}`;
+    case "confirm_appointment":
+      return `confirm_appointment → ${result.ok ? "confirmed" : "failed"}`;
+    case "save_inquiry":
+      return `save_inquiry → ${result.ok ? "CRM lead + call-back task" : "failed"}`;
+    case "save_feedback":
+      return `save_feedback${args.rating ? `(rating: ${args.rating})` : ""} → ${result.ok ? "saved" : "failed"}`;
+    case "save_patient_note":
+      return `save_patient_note → ${result.ok ? "saved context" : "failed"}`;
+    case "save_date_of_birth":
+      return `save_date_of_birth → ${result.ok ? "saved" : "failed"}`;
+    case "transfer_to_staff":
+      return "transfer_to_staff → transferring";
+    case "opt_out_calls":
+      return "opt_out_calls → opted out";
+    case "end_call":
+      return null;
+    default:
+      return `${name} → ${result.ok === false ? "failed" : "done"}`;
+  }
+}
 const words = (s: string) => s.split(/\s+/).filter(Boolean).length;
 const normalizeSpeech = (s: string) => s.toLowerCase().replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, " ").trim();
 
@@ -137,6 +189,7 @@ export class CallSession {
   private llmGenerating = false;
   private lastSpokeAt = 0;
   private playEpoch = 0;
+  private transcriptEvents: TranscriptEvent[] = [];
 
   constructor(private ws: WebSocket, private streamId: string, private callUuid: string, private info: CallInfo) {}
 
@@ -179,6 +232,22 @@ export class CallSession {
       direction: this.info.direction,
       persisted: !this.session.isDemoFallback,
     });
+    if (this.session.purpose === "NO_SHOW_REBOOK") {
+      this.transcriptEvents.push({
+        kind: "context",
+        text: `Outbound call${this.session.missedAppointment?.when ? ` — missed ${this.session.missedAppointment.when}` : " — no-show rebook"}`,
+      });
+    } else if (this.session.purpose === "FEEDBACK") {
+      this.transcriptEvents.push({
+        kind: "context",
+        text: `Outbound feedback call${this.session.missedAppointment?.when ? ` — visited ${this.session.missedAppointment.when}` : ""}`,
+      });
+    } else if (this.session.memory?.openInquiry?.interest) {
+      this.transcriptEvents.push({
+        kind: "context",
+        text: `Prior CRM context: ${String(this.session.memory.openInquiry.interest)}`,
+      });
+    }
     this.messages.push({ role: "system", content: buildPrompt(this.session) });
 
     this.stt.on("interim", (text) => {
@@ -265,6 +334,7 @@ export class CallSession {
     // Greet immediately from cached audio — no LLM round trip for the first words
     const opening = openingLine(this.session);
     this.messages.push({ role: "assistant", content: opening });
+    this.transcriptEvents.push({ kind: "ai", text: opening });
     this.lastAiReply = opening;
     this.recordAiText(opening);
     try {
@@ -394,6 +464,7 @@ export class CallSession {
     if (this.responding) this.interrupt();
     this.lastAiReply = "";
     this.messages.push({ role: "user", content: text });
+    this.transcriptEvents.push({ kind: "caller", text });
     this.turnEndedAt = Date.now();
     this.firstAudioLogged = false;
     this.respond();
@@ -435,6 +506,7 @@ export class CallSession {
             if (!ctrl.signal.aborted && !this.finished) {
               this.playAudio(audio);
               this.messages.push({ role: "assistant", content: ERROR_FALLBACK });
+              this.transcriptEvents.push({ kind: "ai", text: ERROR_FALLBACK });
               return;
             }
           } catch { /* fall back to queueSpeech */ }
@@ -442,6 +514,7 @@ export class CallSession {
             if (!ctrl.signal.aborted && !this.finished) {
               this.queueSpeech(ERROR_FALLBACK, ctrl.signal, []);
               this.messages.push({ role: "assistant", content: ERROR_FALLBACK });
+              this.transcriptEvents.push({ kind: "ai", text: ERROR_FALLBACK });
             }
           } catch { /* best effort */ }
         }
@@ -511,7 +584,11 @@ export class CallSession {
       } catch (e) {
         if (signal.aborted) {
           // Keep roughly what the caller heard so the AI knows it was cut off
-          if (spoken.length) this.messages.push({ role: "assistant", content: `${spoken.join(" ")} …` });
+          if (spoken.length) {
+            const cutText = `${spoken.join(" ")} …`;
+            this.messages.push({ role: "assistant", content: cutText });
+            this.transcriptEvents.push({ kind: "ai", text: cutText });
+          }
           return;
         }
         throw e;
@@ -530,13 +607,20 @@ export class CallSession {
 
       // No tool calls -> push final assistant text cleanly and check closing/post-booking hangup
       if (!calls.length) {
-        if (replyText) this.messages.push({ role: "assistant", content: replyText });
+        if (replyText) {
+          this.messages.push({ role: "assistant", content: replyText });
+          this.transcriptEvents.push({ kind: "ai", text: replyText });
+        }
         const isClosingGoodbye = /\b(goodbye|bye[- ]?bye|bye[!.]?$|have a (great|wonderful|good|nice) (day|evening|weekend)|take care[!.]?$)\b/i.test(replyText);
         if ((this.bookingCompleted && !/\?\s*$/.test(replyText)) || isClosingGoodbye) {
           log.info("auto-ending call after booking or goodbye", { bookingCompleted: this.bookingCompleted, isClosingGoodbye, callId: this.session?.callId });
           this.endRequested = true;
         }
         break;
+      }
+
+      if (fullText) {
+        this.transcriptEvents.push({ kind: "ai", text: fullText });
       }
 
       const parsedCalls = calls.map((c) => {
@@ -557,13 +641,14 @@ export class CallSession {
 
       try {
         // Dead air while we look something up feels robotic: say a quick bridge if the AI didn't already.
-        const lookup = parsedCalls.find((p) => API_TOOLS.has(p.name) && p.name !== "opt_out_calls");
+        const lookup = parsedCalls.find((p) => FILLER_TOOLS.has(p.name));
         const fillerPromise = lookup && !spoken.length ? this.filler(lookup.name, signal) : Promise.resolve(null);
 
         let runAgain = false;
         let endToolCalled = false;
         let bookedNow = false;
-        const results = await Promise.all(parsedCalls.map(async ({ call: c, name, args }) => {
+        const toolNotes: Array<string | null> = new Array(parsedCalls.length).fill(null);
+        const results = await Promise.all(parsedCalls.map(async ({ call: c, name, args }, idx) => {
           let result: Record<string, unknown>;
           if (API_TOOLS.has(name)) {
             if (this.session.isDemoFallback) {
@@ -576,7 +661,7 @@ export class CallSession {
               if (result.ok === true) {
                 this.bookingCompleted = true;
                 bookedNow = true;
-                if (result.smsSent !== true) {
+                if (this.session?.clinic?.smsEnabled !== false && result.smsSent !== true) {
                   this.sendBookingSms(args, result);
                 }
               }
@@ -598,10 +683,15 @@ export class CallSession {
             result = { ok: false, error: `Unknown tool ${name}` };
             runAgain = true;
           }
+          toolNotes[idx] = formatToolTranscript(name, args, result);
           return { role: "tool" as const, tool_call_id: c.id, content: JSON.stringify(result) };
         }));
         const fillerText = await fillerPromise;
         if (this.finished) return;
+
+        for (const note of toolNotes) {
+          if (note) this.transcriptEvents.push({ kind: "tool", text: note });
+        }
 
         // Always push assistant (tool_calls) AND tool results atomically so history is never left unpaired
         this.messages.push({ role: "assistant", content: fullText || fillerText || null, tool_calls: calls });
@@ -621,6 +711,7 @@ export class CallSession {
             .trim();
           if (substantive) {
             this.messages.push({ role: "user", content: substantive });
+            this.transcriptEvents.push({ kind: "caller", text: substantive });
           }
         }
 
@@ -700,6 +791,16 @@ export class CallSession {
   // ---------------- end of call ----------------
 
   private transcript(): string {
+    if (this.transcriptEvents.length > 0) {
+      return this.transcriptEvents
+        .map((e) => {
+          if (e.kind === "context") return `Context: ${e.text}`;
+          if (e.kind === "tool") return `Tool: ${e.text}`;
+          if (e.kind === "caller") return `Caller: ${e.text}`;
+          return `AI: ${e.text}`;
+        })
+        .join("\n");
+    }
     const lines: string[] = [];
     for (const m of this.messages) {
       if ((m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim()) {

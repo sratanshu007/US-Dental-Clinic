@@ -73,6 +73,7 @@ export interface Session {
   providers: Array<Record<string, any>>;
   patient: Record<string, any> | null;
   missedAppointment?: Record<string, any> | null;
+  memory?: Record<string, any> | null;
   features?: Record<string, boolean>;
   isDemoFallback?: boolean;
 }
