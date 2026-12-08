@@ -1,5 +1,6 @@
 import { createApp } from "./app";
 import { config } from "./config";
+import { ensureSchema } from "./db";
 import { startJobs } from "./jobs";
 import { alert, scrub } from "./lib/alerts";
 import { enforceProductionSecurity } from "./lib/securityCheck";
@@ -15,8 +16,12 @@ process.on("uncaughtException", (e) => {
 });
 
 const app = createApp();
-app.listen(config.port, () => {
-  console.log(`[api] listening on :${config.port} (${config.env})${config.dryRun ? " — DRY RUN: SMS/calls are not sent" : ""}`);
-  if (config.jobsEnabled) startJobs();
-  void alert("startup", `API started (${config.env})`, 1);
-});
+ensureSchema()
+  .catch((e) => console.error("[api] schema init error:", e))
+  .finally(() => {
+    app.listen(config.port, () => {
+      console.log(`[api] listening on :${config.port} (${config.env})${config.dryRun ? " — DRY RUN: SMS/calls are not sent" : ""}`);
+      if (config.jobsEnabled) startJobs();
+      void alert("startup", `API started (${config.env})`, 1);
+    });
+  });

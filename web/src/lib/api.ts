@@ -101,7 +101,15 @@ export async function api<T = any>(path: string, init: { method?: string; body?:
     if (typeof window !== "undefined") window.location.href = "/login?expired=1";
   }
   const text = await r.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: any = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (!r.ok) throw new ApiError(r.status, `Request failed (${r.status})`);
+      throw new ApiError(r.status, "Unexpected non-JSON response from API");
+    }
+  }
   if (!r.ok) throw new ApiError(r.status, data?.error ?? `Request failed (${r.status})`);
   return data as T;
 }

@@ -13,12 +13,27 @@ const llmProvider = env("LLM_PROVIDER", "openai").toLowerCase();
 const llmModel = env("OPENAI_MODEL", llmProvider === "openai" ? "gpt-4o-mini" : "");
 if (!llmModel) throw new Error("Set OPENAI_MODEL to the model name from your provider's console (e.g. a Grok model for xAI)");
 
+function normalizeUrl(url: string): string {
+  if (!url) return "";
+  const trimmed = url.trim().replace(/\/$/, "");
+  if (trimmed.startsWith("http://localhost") || trimmed.startsWith("https://localhost") || trimmed.includes("localhost:")) {
+    return trimmed.startsWith("http") ? trimmed : `http://${trimmed}`;
+  }
+  let host = trimmed.replace(/^https?:\/\//, "");
+  if (host === "dental-api" || host.startsWith("dental-api:")) {
+    host = "dental-api-7h2u.onrender.com";
+  } else if (!host.includes(".")) {
+    host = `${host}.onrender.com`;
+  }
+  return `https://${host}`;
+}
+
 export const config = {
   env: env("NODE_ENV", "development"),
   port: Number(env("PORT", "7860")),
   // Public HTTPS URL of THIS service (Plivo calls it), e.g. https://voice.yourdomain.com
-  publicUrl: env("PUBLIC_URL", "http://localhost:7860").replace(/\/$/, ""),
-  apiUrl: env("API_URL", "http://localhost:4000").replace(/\/$/, ""),
+  publicUrl: normalizeUrl(env("PUBLIC_URL") || env("RENDER_EXTERNAL_URL") || "http://localhost:7860"),
+  apiUrl: normalizeUrl(env("API_URL") || env("BACKEND_API_URL") || "http://localhost:4000"),
   internalApiKey: req("INTERNAL_API_KEY"),
 
   plivo: {
