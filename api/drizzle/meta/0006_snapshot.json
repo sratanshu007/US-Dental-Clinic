@@ -1,6 +1,6 @@
 {
-  "id": "5b38e20d-5533-4f2e-b8eb-f2d7d3066132",
-  "prevId": "4e657ffb-720b-41b0-b24d-eece55a89557",
+  "id": "f2ffd509-b8f8-438e-8791-c44bcaf89352",
+  "prevId": "988a780d-3987-440f-aabf-9561f3e54746",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -34,18 +34,6 @@
         },
         "service_id": {
           "name": "service_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "slot_id": {
-          "name": "slot_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "patient_name": {
-          "name": "patient_name",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -162,21 +150,6 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
-        },
-        "appointments_slot_id": {
-          "name": "appointments_slot_id",
-          "columns": [
-            {
-              "expression": "slot_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {
@@ -230,19 +203,6 @@
             "id"
           ],
           "onDelete": "no action",
-          "onUpdate": "no action"
-        },
-        "appointments_slot_id_slots_id_fk": {
-          "name": "appointments_slot_id_slots_id_fk",
-          "tableFrom": "appointments",
-          "tableTo": "slots",
-          "columnsFrom": [
-            "slot_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },
@@ -470,6 +430,31 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "quality_json": {
+          "name": "quality_json",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "needs_review": {
+          "name": "needs_review",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "recording_path": {
+          "name": "recording_path",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recording_seconds": {
+          "name": "recording_seconds",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {
@@ -668,13 +653,6 @@
           "notNull": true,
           "default": 30
         },
-        "slot_window_days": {
-          "name": "slot_window_days",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 7
-        },
         "ai_enabled": {
           "name": "ai_enabled",
           "type": "boolean",
@@ -811,6 +789,91 @@
           "primaryKey": false,
           "notNull": true,
           "default": true
+        },
+        "insurance_accepted": {
+          "name": "insurance_accepted",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "clinic_rules": {
+          "name": "clinic_rules",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "google_review_url": {
+          "name": "google_review_url",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "record_calls": {
+          "name": "record_calls",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "missed_call_text_back": {
+          "name": "missed_call_text_back",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "recall_enabled": {
+          "name": "recall_enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "recall_months": {
+          "name": "recall_months",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 6
+        },
+        "recall_daily_limit": {
+          "name": "recall_daily_limit",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 25
+        },
+        "spanish_enabled": {
+          "name": "spanish_enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "razorpay_subscription_id": {
+          "name": "razorpay_subscription_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "setup_progress": {
+          "name": "setup_progress",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
+        },
+        "setup_completed_at": {
+          "name": "setup_completed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "ten_dlc_info": {
+          "name": "ten_dlc_info",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
         },
         "active": {
           "name": "active",
@@ -2009,6 +2072,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "last_visit_at": {
+          "name": "last_visit_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recall_last_at": {
+          "name": "recall_last_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "notes_enc": {
           "name": "notes_enc",
           "type": "text",
@@ -2460,139 +2535,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.slots": {
-      "name": "slots",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "text",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "clinic_id": {
-          "name": "clinic_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "slot_date": {
-          "name": "slot_date",
-          "type": "date",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "start_time": {
-          "name": "start_time",
-          "type": "time(0)",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "capacity": {
-          "name": "capacity",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 1
-        },
-        "is_open": {
-          "name": "is_open",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "slots_clinic_date_time": {
-          "name": "slots_clinic_date_time",
-          "columns": [
-            {
-              "expression": "clinic_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "slot_date",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "start_time",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "slots_clinic_date": {
-          "name": "slots_clinic_date",
-          "columns": [
-            {
-              "expression": "clinic_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "slot_date",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "slots_clinic_id_clinics_id_fk": {
-          "name": "slots_clinic_id_clinics_id_fk",
-          "tableFrom": "slots",
-          "tableTo": "clinics",
-          "columnsFrom": [
-            "clinic_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "slots_capacity_range": {
-          "name": "slots_capacity_range",
-          "value": "\"slots\".\"capacity\" >= 1 AND \"slots\".\"capacity\" <= 20"
-        }
-      },
-      "isRLSEnabled": false
-    },
     "public.sms_messages": {
       "name": "sms_messages",
       "schema": "",
@@ -2956,8 +2898,7 @@
         "SHOWED",
         "NO_SHOW",
         "CANCELLED",
-        "RESCHEDULED",
-        "NEEDS_RESCHEDULE"
+        "RESCHEDULED"
       ]
     },
     "public.billing_status": {
@@ -2995,7 +2936,8 @@
       "values": [
         "RECEPTION",
         "NO_SHOW_REBOOK",
-        "FEEDBACK"
+        "FEEDBACK",
+        "RECALL"
       ]
     },
     "public.channel": {

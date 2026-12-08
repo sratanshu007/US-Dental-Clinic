@@ -1,6 +1,6 @@
 // Background jobs: reminders, auto no-show, outbound AI calls / SMS, daily report, data retention.
 import cron from "node-cron";
-import { and, eq, gte, inArray, isNull, lt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { DateTime } from "luxon";
 import { config } from "../config";
 import { db, schema } from "../db";
@@ -11,9 +11,11 @@ import { notifyClinic } from "../services/notify";
 import { dailySummary } from "../services/reports";
 import { setAppointmentStatus } from "../services/scheduling";
 import { sendSms } from "../services/sms";
-import { billingAllowsService } from "../services/plans";
+import { billingAllowsService, features } from "../services/plans";
 import { alert, scrub } from "../lib/alerts";
 import { billingJob } from "../services/billing";
+import { deleteRecording } from "../services/recordings";
+import { syncAllPms } from "../services/pms";
 import { reminderText } from "../services/smsText";
 
 const running = new Set<string>();
@@ -102,8 +104,8 @@ export async function dispatchOutbound() {
         .where(eq(schema.outboundTasks.id, task.id));
       continue;
     }
-    // Patient already rebooked something in the future? Skip the no-show call.
-    if (task.purpose === "NO_SHOW_REBOOK") {
+    // Patient already has something booked in the future? Skip the no-show / recall call.
+    if (task.purpose === "NO_SHOW_REBOOK" || task.purpose === "RECALL") {
       const future = await db.query.appointments.findFirst({
         where: and(eq(schema.appointments.patientId, patient.id), gte(schema.appointments.startAt, new Date()), inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"])),
       });
@@ -128,8 +130,10 @@ export async function dispatchOutbound() {
     if (task.channel === "SMS") {
       const text = task.purpose === "FEEDBACK"
         ? `Thanks for visiting ${clinic.name}! How was your visit? Reply with a number 1-5 (5 = great) and any comments.`
-        : `${clinic.name}: we missed you today. Call ${formatUsPhone(clinic.aiPhoneNumber)} any time to pick a new time.`;
-      const r = await sendSms(clinic, patient, text, task.purpose === "FEEDBACK" ? "FEEDBACK_REQUEST" : "NO_SHOW");
+        : task.purpose === "RECALL"
+          ? `${clinic.name}: it's time for your next checkup! Call ${formatUsPhone(clinic.aiPhoneNumber)} any time and our assistant will find you a time.`
+          : `${clinic.name}: we missed you today. Call ${formatUsPhone(clinic.aiPhoneNumber)} any time to pick a new time.`;
+      const r = await sendSms(clinic, patient, text, task.purpose === "FEEDBACK" ? "FEEDBACK_REQUEST" : task.purpose === "RECALL" ? "RECALL" : "NO_SHOW");
       await db.update(schema.outboundTasks).set({ status: r.sent ? "DONE" : "FAILED", lastError: r.reason }).where(eq(schema.outboundTasks.id, task.id));
       continue;
     }
@@ -162,6 +166,55 @@ export async function dispatchOutbound() {
       await db.update(schema.outboundTasks)
         .set({ status: "PENDING", lastError: (e as Error).message, nextAttemptAt: new Date(Date.now() + 15 * 60_000) })
         .where(eq(schema.outboundTasks.id, task.id));
+    }
+  }
+}
+
+/**
+ * Recall / reactivation (Growth and Pro): patients whose last visit was more than `recallMonths` ago and who
+ * have nothing booked get one AI call (or a text, if they only agreed to texts and the clinic allows such texts).
+ * At most `recallDailyLimit` new recalls per clinic per day, and never the same patient twice within 30 days.
+ */
+export async function recallJob() {
+  const clinics = await db.query.clinics.findMany({ where: and(eq(schema.clinics.active, true), eq(schema.clinics.recallEnabled, true)) });
+  for (const clinic of clinics) {
+    if (!features(clinic).recall || !clinic.aiEnabled || !billingAllowsService(clinic)) continue;
+    const now = DateTime.now().setZone(clinic.timezone);
+    const [{ n }] = await db.select({ n: sql<number>`count(*)::int` }).from(schema.outboundTasks).where(and(
+      eq(schema.outboundTasks.clinicId, clinic.id), eq(schema.outboundTasks.purpose, "RECALL"),
+      gte(schema.outboundTasks.createdAt, now.startOf("day").toJSDate()),
+    ));
+    let remaining = clinic.recallDailyLimit - n;
+    if (remaining <= 0) continue;
+    const due = await db.query.patients.findMany({
+      where: and(
+        eq(schema.patients.clinicId, clinic.id),
+        lte(schema.patients.lastVisitAt, now.minus({ months: clinic.recallMonths }).toJSDate()),
+        or(isNull(schema.patients.recallLastAt), lt(schema.patients.recallLastAt, now.minus({ days: 30 }).toJSDate())),
+        eq(schema.patients.callOptOut, false),
+      ),
+      orderBy: asc(schema.patients.lastVisitAt),
+      limit: remaining * 3,
+    });
+    for (const p of due) {
+      if (remaining <= 0) break;
+      const canCall = p.callConsent && !p.callOptOut;
+      const canText = p.smsConsent && !p.smsOptOut && !clinic.smsOnlyBooked && clinic.smsEnabled;
+      if (!canCall && !canText) continue;
+      const booked = await db.query.appointments.findFirst({
+        where: and(eq(schema.appointments.patientId, p.id), gte(schema.appointments.startAt, new Date()), inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"])),
+      });
+      if (booked) continue;
+      const open = await db.query.outboundTasks.findFirst({
+        where: and(eq(schema.outboundTasks.patientId, p.id), inArray(schema.outboundTasks.status, ["PENDING", "IN_PROGRESS"])),
+      });
+      if (open) continue;
+      await db.insert(schema.outboundTasks).values({
+        clinicId: clinic.id, patientId: p.id, purpose: "RECALL", channel: canCall ? "CALL" : "SMS",
+        nextAttemptAt: nextCallingTime(now, clinic.callingHoursStart, clinic.callingHoursEnd).toJSDate(),
+      });
+      await db.update(schema.patients).set({ recallLastAt: new Date() }).where(eq(schema.patients.id, p.id));
+      remaining--;
     }
   }
 }
@@ -214,6 +267,15 @@ export async function purgeOldData() {
     await db.update(schema.calls).set({ transcriptEnc: null, summaryEnc: null })
       .where(and(eq(schema.calls.clinicId, clinic.id), lt(schema.calls.startedAt, cutoff)));
     await db.delete(schema.smsMessages).where(and(eq(schema.smsMessages.clinicId, clinic.id), lt(schema.smsMessages.createdAt, cutoff)));
+    // Recordings follow the same retention period
+    const old = await db.query.calls.findMany({
+      where: and(eq(schema.calls.clinicId, clinic.id), lt(schema.calls.startedAt, cutoff), isNotNull(schema.calls.recordingPath)),
+      columns: { id: true, recordingPath: true },
+    });
+    for (const c of old) {
+      await deleteRecording(c.recordingPath!);
+      await db.update(schema.calls).set({ recordingPath: null, recordingSeconds: null }).where(eq(schema.calls.id, c.id));
+    }
   }
   await db.delete(schema.sessions).where(lt(schema.sessions.expiresAt, new Date()));
   // Secure patient links: drop them a week after they expire
@@ -229,6 +291,8 @@ export function startJobs() {
   });
   cron.schedule("*/5 * * * *", () => void once("autoNoShow", autoNoShow));
   cron.schedule("17 3 * * *", () => void once("purge", purgeOldData));
+  cron.schedule("*/5 * * * *", () => void once("pmsSync", syncAllPms));
   cron.schedule("7 * * * *", () => void once("billing", billingJob));
+  cron.schedule("23 * * * *", () => void once("recall", recallJob));
   console.log("[jobs] scheduled");
 }

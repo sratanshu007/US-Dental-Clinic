@@ -19,7 +19,6 @@ const mock = {
   transfers: [] as string[],
   summaries: 0,
   userTurns: [] as string[],
-  endedPayloads: [] as Array<Record<string, any>>,
   ttsSockets: 0,
   llmDelayMs: 0,
 };
@@ -35,19 +34,17 @@ function llmReply(body: any): { text?: string; tools?: Array<{ name: string; arg
   const last = msgs[msgs.length - 1];
   const lastUser = [...msgs].reverse().find((m) => m.role === "user")?.content ?? "";
   if (last.role === "user") mock.userTurns.push(last.content);
-  if (last.role === "user" && /book a cleaning/i.test(last.content)) return { tools: [{ name: "get_available_slots", args: {} }] };
+  if (last.role === "user" && /book a cleaning/i.test(last.content)) return { tools: [{ name: "check_availability", args: {} }] };
   if (last.role === "user" && /yes/i.test(last.content)) {
-    const slots = msgs.filter((m) => m.role === "tool").map((m) => JSON.parse(m.content)).find((r) => Array.isArray(r.slots))?.slots;
-    if (slots?.length) {
-      return { tools: [{ name: "book_slot", args: { slot_id: slots[0].slot_id, patient_name: "Nora Vance", reason: "cleaning" } }] };
-    }
+    const slots = msgs.filter((m) => m.role === "tool").map((m) => JSON.parse(m.content)).find((r) => r.slots)?.slots;
+    return { tools: [{ name: "book_appointment", args: { startAt: slots[0].startAt, firstName: "Nora", lastName: "Vance", dateOfBirth: "1985-02-03", smsConsent: false, callConsent: true } }] };
   }
   if (last.role === "user" && /person|human/i.test(last.content)) return { tools: [{ name: "transfer_to_staff", args: { reason: "asked for a person" } }] };
   if (last.role === "user" && /bye/i.test(last.content)) return { text: "Thanks for calling. Goodbye!", tools: [{ name: "end_call", args: {} }] };
   if (last.role === "tool") {
     const r = JSON.parse(last.content);
-    if (Array.isArray(r.slots) && r.slots.length > 0) return { text: `The soonest opening is ${r.slots[0].when ?? r.slots[0].time_label ?? "soon"}. Does that work for you?` };
-    if (r.appointmentId || (r.ok === true && /yes/i.test(lastUser))) return { text: "You're all set. Anything else I can help with?" };
+    if (r.slots) return { text: `The soonest opening is ${r.slots[0].label ?? "soon"}. Does that work for you?` };
+    if (r.appointmentId || r.ok === true && /yes/i.test(lastUser)) return { text: "You're all set. Anything else I can help with?" };
     if (r.message && /connecting/i.test(r.message)) return { text: "Connecting you to the front desk now." };
     return { text: "Okay." };
   }
@@ -67,50 +64,11 @@ function sse(res: http.ServerResponse, reply: ReturnType<typeof llmReply>) {
 }
 
 const listen = (srv: http.Server) => new Promise<number>((r) => srv.listen(0, "127.0.0.1", () => r((srv.address() as AddressInfo).port)));
-let llmSrv: http.Server, dgSrv: http.Server, plivoSrv: http.Server, mockApiSrv: http.Server | null = null;
+let llmSrv: http.Server, dgSrv: http.Server, plivoSrv: http.Server;
 let voice: typeof import("../src/server");
 let voiceBase = "";
 
 before(async () => {
-  if (!process.env.API_URL) {
-    mockApiSrv = http.createServer(async (req, res) => {
-      let b = ""; for await (const c of req) b += c;
-      const body = b ? JSON.parse(b) : {};
-      res.writeHead(200, { "Content-Type": "application/json" });
-      if (req.url === "/health") return res.end(JSON.stringify({ ok: true }));
-      if (req.url === "/internal/calls/start") {
-        return res.end(JSON.stringify({
-          callId: `c-mock-${Date.now()}`,
-          purpose: "RECEPTION",
-          clinic: { name: "Demo Family Dental", timezone: "America/Chicago", businessHours: { mon: [["08:00", "17:00"]] }, nowLocal: "Wednesday 9:00 AM", todayISO: "2026-12-02" },
-          services: [{ id: "s1", name: "Cleaning", durationMin: 45 }],
-          providers: [],
-          patient: null,
-        }));
-      }
-      if (req.url === "/internal/tools/get_available_slots") {
-        return res.end(JSON.stringify({
-          ok: true,
-          slots: [{ slot_id: "slot-mock-1", date: "2026-12-03", time: "10:00", time_label: "10:00 AM", when: "Thursday, December 3 at 10:00 AM", left: 2 }],
-          otherDates: [],
-        }));
-      }
-      if (req.url === "/internal/tools/book_slot") {
-        return res.end(JSON.stringify({
-          ok: true,
-          appointmentId: "appt-mock-1",
-          slot_id: body.args?.slot_id ?? "slot-mock-1",
-          when: "Thursday, December 3 at 10:00 AM",
-          smsSent: false,
-        }));
-      }
-      if (/^\/internal\/calls\/[^/]+\/end$/.test(req.url ?? "")) {
-        mock.endedPayloads.push(body);
-        return res.end(JSON.stringify({ ok: true }));
-      }
-      return res.end(JSON.stringify({ ok: true }));
-    });
-  }
   llmSrv = http.createServer(async (req, res) => {
     let b = ""; for await (const c of req) b += c;
     const body = JSON.parse(b);
@@ -129,7 +87,7 @@ before(async () => {
   wss.on("connection", (ws, req) => {
     assert.match(String(req.headers.authorization), /^Token /);
     assert.match(req.url ?? "", /mip_opt_out=true/);
-    if ((req.url ?? "").startsWith("/v1/speak")) {
+    if (/^\/v[12]\/speak/.test(req.url ?? "")) {
       // Streaming TTS: Speak -> (Flush) -> audio + Flushed; Clear -> Cleared
       mock.ttsSockets++;
       ws.on("message", (d) => {
@@ -149,29 +107,23 @@ before(async () => {
     if (req.method === "POST" && /aleg_url/.test(b)) mock.transfers.push(JSON.parse(b).aleg_url);
     res.writeHead(200, { "Content-Type": "application/json" }); res.end("{}");
   });
-  const apiPort = mockApiSrv ? await listen(mockApiSrv) : 0;
   [llmPort, dgPort, plivoPort] = await Promise.all([listen(llmSrv), listen(dgSrv), listen(plivoSrv)]);
 
   Object.assign(process.env, {
-    INTERNAL_API_KEY: process.env.INTERNAL_API_KEY ?? "dev-internal-key",
     OPENAI_BASE_URL: `http://127.0.0.1:${llmPort}`, OPENAI_API_KEY: "sk-test", OPENAI_MODEL: "test-model",
     DEEPGRAM_API_KEY: "dg-test", DEEPGRAM_WS_URL: `ws://127.0.0.1:${dgPort}/v1/listen`, DEEPGRAM_API_URL: `http://127.0.0.1:${dgPort}/v1`,
     PLIVO_AUTH_ID: "MATEST", PLIVO_AUTH_TOKEN: AUTH_TOKEN, PLIVO_API_BASE: `http://127.0.0.1:${plivoPort}`, VERIFY_PLIVO_SIGNATURE: "true",
-    API_URL: process.env.API_URL ?? `http://127.0.0.1:${apiPort}`, PUBLIC_URL: "http://127.0.0.1:0", LOG_LEVEL: "warn",
-    THINKING_ACK_MS: "900",
+    API_URL: process.env.API_URL ?? "http://localhost:4000", PUBLIC_URL: "http://127.0.0.1:0", LOG_LEVEL: "warn", THINKING_ACK_MS: "900", ENDPOINTING_MS: "300", INCOMPLETE_WAIT_MS: "700",
   });
   voice = await import("../src/server");
   const port = await new Promise<number>((r) => voice.server.listen(0, "127.0.0.1", () => r((voice.server.address() as AddressInfo).port)));
   voiceBase = `http://127.0.0.1:${port}`;
   const { config } = await import("../src/config");
   (config as any).publicUrl = voiceBase; // so signatures and ws URLs use the real port
-  (config as any).llm.baseUrl = `http://127.0.0.1:${llmPort}`;
-  (config as any).llm.apiKey = "sk-test";
-  (config as any).deepgram.thinkingAckMs = 900;
 });
 
 after(() => {
-  voice?.server.close(); llmSrv.close(); dgSrv.close(); plivoSrv.close(); mockApiSrv?.close();
+  voice?.server.close(); llmSrv.close(); dgSrv.close(); plivoSrv.close();
   setTimeout(() => process.exit(0), 200).unref();
 });
 
@@ -242,10 +194,7 @@ test("full call: instant greeting, fast replies, human turn-taking, booking, goo
   await until(() => state.audioBytes > 0, 8000, "greeting audio");
   const greetMs = state.audioEvents[0] - connectedAt;
   assert.equal(mock.llmRequests, 0, "greeting must not wait for the LLM");
-  assert.ok(
-    mock.ttsRequests.some((t) => /Demo Family Dental/.test(t) && /record(ed|ing) (this call )?for monitoring purposes/.test(t) && /AI assistant/.test(t)),
-    "greeting has the disclosure",
-  );
+  assert.ok(mock.ttsRequests.some((t) => /This call is from Demo Family Dental/.test(t) && /recording this call for monitoring purposes/.test(t) && /AI assistant/.test(t)), "greeting has the disclosure");
   assert.ok(mock.ttsSockets >= 1, "streaming TTS socket opened");
   await until(() => mock.sttBytes > 1000, 4000, "caller audio forwarded to STT");
   await wait(150);
@@ -296,14 +245,6 @@ test("full call: instant greeting, fast replies, human turn-taking, booking, goo
   sttSay("Great, bye!");
   await until(() => mock.hangups.some((u) => u.includes(callUuid)), 8000, "Plivo hangup after goodbye");
   await until(() => mock.summaries > 0, 8000, "call summary");
-  if (mockApiSrv) {
-    await until(() => mock.endedPayloads.length > 0, 4000, "calls/end payload");
-    const tr = String(mock.endedPayloads[0].transcript ?? "");
-    assert.match(tr, /AI: /);
-    assert.match(tr, /Caller: /);
-    assert.match(tr, /Tool: get_available_slots/);
-    assert.match(tr, /Tool: book_slot/);
-  }
   ws.close();
   console.log(`# timing: greeting ${greetMs} ms after connect; reply ${firstReplyMs} ms after caller stopped (600 ms LLM); "Mm-hmm" after ${ackMs} ms (1.6 s LLM)`);
   assert.ok(greetMs < 1500, `greeting took ${greetMs} ms`);

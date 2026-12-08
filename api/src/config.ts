@@ -6,25 +6,6 @@ function required(name: string): string {
   return v;
 }
 
-function normalizeUrl(url: string): string {
-  if (!url) return "";
-  const trimmed = url.trim().replace(/\/$/, "");
-  // Always respect explicit http:// or https:// scheme
-  if (/^https?:\/\//i.test(trimmed)) {
-    return trimmed;
-  }
-  const bare = trimmed.split("/")[0];
-  if (
-    bare.startsWith("localhost") ||
-    bare.startsWith("127.0.0.1") ||
-    bare.startsWith("0.0.0.0") ||
-    !bare.includes(".")
-  ) {
-    return `http://${trimmed}`;
-  }
-  return `https://${trimmed}`;
-}
-
 export const config = {
   env: process.env.NODE_ENV ?? "development",
   port: Number(process.env.PORT ?? 4000),
@@ -37,16 +18,16 @@ export const config = {
   internalApiKey: required("INTERNAL_API_KEY"),
   // Optional: only accept /internal calls from these IPs (comma-separated), e.g. the voice container
   internalAllowedIps: (process.env.INTERNAL_ALLOWED_IPS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
-  requireAdminMfa: process.env.REQUIRE_ADMIN_MFA === "true",
+  requireAdminMfa: (process.env.REQUIRE_ADMIN_MFA ?? (process.env.NODE_ENV === "production" ? "true" : "false")) === "true",
   // Account lockout after repeated wrong passwords
   maxFailedLogins: Number(process.env.MAX_FAILED_LOGINS ?? 5),
   lockoutMinutes: Number(process.env.LOCKOUT_MINUTES ?? 15),
   corsOrigins: (process.env.CORS_ORIGINS ?? "http://localhost:3000").split(",").map((s) => s.trim()),
-  publicApiUrl: normalizeUrl(process.env.PUBLIC_API_URL ?? process.env.RENDER_EXTERNAL_URL ?? "http://localhost:4000"),
+  publicApiUrl: process.env.PUBLIC_API_URL ?? "http://localhost:4000",
   // Public base URL for secure patient links in texts, e.g. https://dd-care.com (proxied to this API).
   // Use your own short domain — carriers often block public link shorteners.
-  patientLinkBase: normalizeUrl(process.env.PATIENT_LINK_BASE ?? process.env.PUBLIC_API_URL ?? process.env.RENDER_EXTERNAL_URL ?? "http://localhost:4000"),
-  voiceAgentUrl: normalizeUrl(process.env.VOICE_AGENT_URL ?? "http://localhost:7860"),
+  patientLinkBase: (process.env.PATIENT_LINK_BASE ?? process.env.PUBLIC_API_URL ?? "http://localhost:4000").replace(/\/$/, ""),
+  voiceAgentUrl: process.env.VOICE_AGENT_URL ?? "http://localhost:7860",
   plivo: {
     authId: process.env.PLIVO_AUTH_ID ?? "",
     authToken: process.env.PLIVO_AUTH_TOKEN ?? "",
@@ -58,6 +39,19 @@ export const config = {
     apiUrl: process.env.OPEN_DENTAL_API_URL ?? "https://api.opendental.com/api/v1",
     // Ours, from Open Dental's Developer Portal (vendor.relations@opendental.com). Each office adds its own customer key.
     developerKey: process.env.OPEN_DENTAL_DEVELOPER_KEY ?? "",
+  },
+  // Razorpay Subscriptions (for Indian businesses billing US clinics in USD; settles in INR).
+  // Create one monthly plan per tier in the Razorpay dashboard (currency USD) and paste the plan IDs here.
+  razorpay: {
+    keyId: process.env.RAZORPAY_KEY_ID ?? "",
+    keySecret: process.env.RAZORPAY_KEY_SECRET ?? "",
+    webhookSecret: process.env.RAZORPAY_WEBHOOK_SECRET ?? "",
+    apiBase: (process.env.RAZORPAY_API_BASE ?? "https://api.razorpay.com/v1").replace(/\/$/, ""),
+    plans: {
+      STARTER: process.env.RAZORPAY_PLAN_STARTER ?? "",
+      GROWTH: process.env.RAZORPAY_PLAN_GROWTH ?? "",
+      PRO: process.env.RAZORPAY_PLAN_PRO ?? "",
+    } as Record<string, string>,
   },
   stripe: {
     secretKey: process.env.STRIPE_SECRET_KEY ?? "",
@@ -73,6 +67,8 @@ export const config = {
   },
   // Operations alerts (Slack/Discord/Teams incoming webhook). Messages never contain patient data.
   alertWebhookUrl: process.env.ALERT_WEBHOOK_URL ?? "",
+  // Encrypted call recordings live here. In Docker this is a volume on the encrypted disk; back it up with the database.
+  recordingsDir: process.env.RECORDINGS_DIR ?? "./data/recordings",
   webAppUrl: (process.env.WEB_APP_URL ?? "http://localhost:3000").replace(/\/$/, ""),
   accessTokenMinutes: Number(process.env.ACCESS_TOKEN_MINUTES ?? 15),
   refreshTokenDays: Number(process.env.REFRESH_TOKEN_DAYS ?? 7),

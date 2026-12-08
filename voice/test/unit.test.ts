@@ -27,10 +27,6 @@ test("every greeting says who's calling, that it's recorded for monitoring, and 
 test("tools per call type", async () => {
   const { toolsFor } = await import("../src/tools");
   const names = (p: string, t: boolean) => toolsFor(p, t).map((x) => x.function.name);
-  assert.ok(names("RECEPTION", true).includes("get_available_slots"));
-  assert.ok(names("RECEPTION", true).includes("book_slot"));
-  assert.ok(!names("RECEPTION", true).includes("check_availability"));
-  assert.ok(!names("RECEPTION", true).includes("book_appointment"));
   assert.ok(names("RECEPTION", true).includes("transfer_to_staff"));
   assert.ok(!names("RECEPTION", false).includes("transfer_to_staff"));
   assert.ok(names("RECEPTION", false).includes("verify_caller"));
@@ -45,158 +41,66 @@ test("hours text", async () => {
   assert.match(t, /Sunday: closed/);
 });
 
-test("normalizePhone handles standard US and international numbers", async () => {
-  const { normalizePhone } = await import("../src/plivo");
-  assert.equal(normalizePhone("2105551234"), "+12105551234");
-  assert.equal(normalizePhone("12105551234"), "+12105551234");
-  assert.equal(normalizePhone("+1-210-555-1234"), "+12105551234");
-  assert.equal(normalizePhone("(210) 555-1234"), "+12105551234");
-  assert.equal(normalizePhone("invalid"), null);
+test("recorder mixes both sides into a playable WAV and drops unplayed AI audio on barge-in", async () => {
+  const { Recorder } = await import("../src/recorder");
+  const r = new Recorder(60);
+  r.addCaller(Buffer.alloc(8000, 0xff)); // 1 s of caller silence
+  r.addAi(Buffer.alloc(16000, 0x00)); // 2 s of loud AI audio queued at once
+  r.clear(); // caller barged in right away: the queued AI audio was never heard
+  const wav = r.toWav();
+  assert.equal(wav.toString("ascii", 0, 4), "RIFF");
+  assert.equal(wav.toString("ascii", 8, 12), "WAVE");
+  assert.equal(wav.readUInt16LE(20), 1, "PCM");
+  assert.equal(wav.readUInt32LE(24), 8000);
+  assert.ok(r.seconds >= 0.99 && r.seconds < 1.5, `about 1 s long, got ${r.seconds}`);
 });
 
-test("normalizeUrl preserves explicit http schemes for local/VPS endpoints", async () => {
-  const { normalizeUrl } = await import("../src/config");
-  assert.equal(normalizeUrl("http://127.0.0.1:4010/"), "http://127.0.0.1:4010");
-  assert.equal(normalizeUrl("http://localhost:4010"), "http://localhost:4010");
-  assert.equal(normalizeUrl("http://api:4000"), "http://api:4000");
-  assert.equal(normalizeUrl("127.0.0.1:4010"), "http://127.0.0.1:4010");
-  assert.equal(normalizeUrl("api.example.com"), "https://api.example.com");
-});
-
-test("US dental clinic prompts enforce confirmation gate, clinic data, and DEMO_MODE switch", async () => {
+test("reception prompt: insurance list, clinic rules, listen-first, honest about texts; demo mode", async () => {
   const { buildPrompt } = await import("../src/prompts");
-  const { DEFAULT_DEMO_SESSION } = await import("../src/apiClient");
-  const { LOOKUP_REASSURE, ERROR_FALLBACK } = await import("../src/tts");
-
-  const prev = process.env.DEMO_MODE;
+  const s: any = {
+    callId: "c1", purpose: "RECEPTION", patient: null, services: [], providers: [],
+    clinic: { name: "Demo Family Dental", businessHours: {}, insuranceAccepted: "Delta Dental PPO", clinicRules: "No implants on Fridays", nowLocal: "Monday", todayISO: "2026-12-07" },
+  };
+  const p = buildPrompt(s);
+  assert.match(p, /Delta Dental PPO/);
+  assert.match(p, /No implants on Fridays/);
+  assert.match(p, /Listen first/);
+  assert.match(p, /confirmationText: true/);
+  process.env.DEMO_MODE = "1";
   try {
-    process.env.DEMO_MODE = "0";
-    const prodPrompt = buildPrompt(DEFAULT_DEMO_SESSION);
-    assert.match(prodPrompt, /Demo Family Dental/);
-    assert.match(prodPrompt, /Dr\. Maria Lopez/);
-    assert.match(prodPrompt, /Delta Dental/);
-    assert.match(prodPrompt, /Shall I book it\?/);
-    assert.match(prodPrompt, /end_call/);
-
-    process.env.DEMO_MODE = "1";
-    const demo = buildPrompt(DEFAULT_DEMO_SESSION);
-    assert.match(demo, /Listening comes first/);
-    assert.match(demo, /Shall I book it\?/);
-    assert.match(demo, /After every visit, I call the patient/);
-    assert.match(demo, /Demo Family Dental/);
+    const d = buildPrompt(s);
+    assert.match(d, /follow-up calls/);
+    assert.match(d, /Shall I book it\?/);
   } finally {
-    if (prev === undefined) delete process.env.DEMO_MODE;
-    else process.env.DEMO_MODE = prev;
+    delete process.env.DEMO_MODE;
   }
-
-  assert.equal(LOOKUP_REASSURE, "Yes, I'm here. Just checking that for you.");
-  assert.match(ERROR_FALLBACK, /Sorry, I'm having a little trouble/);
 });
 
-test("prompts require checking live DB slots and have no hardcoded slot lists", async () => {
-  const { buildPrompt } = await import("../src/prompts");
-  const { DEFAULT_DEMO_SESSION, tool } = await import("../src/apiClient");
-
-  assert.equal((DEFAULT_DEMO_SESSION as any).upcomingSlots, undefined, "no hardcoded upcomingSlots on demo session");
-
-  const prev = process.env.DEMO_MODE;
-  try {
-    process.env.DEMO_MODE = "0";
-    const prod = buildPrompt(DEFAULT_DEMO_SESSION);
-    assert.match(prod, /Never invent times/i);
-    assert.match(prod, /Always call get_available_slots first/i);
-    assert.match(prod, /at most 3/i);
-    assert.match(prod, /book_slot/);
-    assert.doesNotMatch(prod, /Upcoming available appointment slots/);
-
-    process.env.DEMO_MODE = "1";
-    const demo = buildPrompt(DEFAULT_DEMO_SESSION);
-    assert.match(demo, /Never invent times/i);
-    assert.match(demo, /Always call get_available_slots first/i);
-    assert.match(demo, /at most 3/i);
-    assert.match(demo, /book_slot/);
-    assert.doesNotMatch(demo, /Upcoming available appointment slots/);
-  } finally {
-    if (prev === undefined) delete process.env.DEMO_MODE;
-    else process.env.DEMO_MODE = prev;
-  }
-
-  // Verify unreachable API does not invent fake slots
-  const unreachable = await tool("get_available_slots", "nonexistent-call", {});
-  assert.equal(unreachable.ok, false);
-  assert.deepEqual(unreachable.slots, []);
+test("v6: Spanish clinics get the Spanish block + bilingual greeting; English clinics don't", async () => {
+  const { buildPrompt, openingLine } = await import("../src/prompts");
+  const { config } = await import("../src/config");
+  const s: any = {
+    callId: "c2", purpose: "RECEPTION", patient: null, services: [], providers: [],
+    clinic: { name: "Demo Family Dental", businessHours: {}, nowLocal: "Monday", todayISO: "2026-12-07", spanish: true },
+  };
+  assert.match(buildPrompt(s), /Latin American Spanish/);
+  assert.match(openingLine(s), /Para español/);
+  assert.match(openingLine(s), /AI assistant/, "disclosure still in English first");
+  s.clinic.spanish = false;
+  assert.doesNotMatch(buildPrompt(s), /Latin American Spanish/);
+  assert.doesNotMatch(openingLine(s), /español/);
+  assert.match(config.deepgram.spanishVoice, /^aura-2-\w+-es$/, "a code-switching Aura-2 Spanish voice");
 });
 
-test("TtsStream.clear() is a safe no-op when idle so subsequent audio is not dropped", async () => {
-  const { TtsStream } = await import("../src/tts");
-  const stream = new TtsStream();
-  stream.clear();
-  assert.equal((stream as any).clearing, false);
-});
-
-test("speakerphone echo guard and question-reply backchannel handling", async () => {
-  const { isEchoMatch, shouldIgnoreBackchannel } = await import("../src/call");
-
-  const recent = ["let me check whats open for cleaning services just a moment please"];
-  assert.equal(isEchoMatch("Just a moment please.", recent, true), true, "speakerphone echo of filler must be dropped");
-  assert.equal(isEchoMatch("Tomorrow at 10 AM", ["i have tomorrow at 10 am or 2 pm"], true), false, "short caller time choice must NOT be dropped");
-
-  assert.equal(
-    shouldIgnoreBackchannel("Yes.", {
-      hasUserBuf: false,
-      isAiTalking: true,
-      isLlmGenerating: false,
-      lastAiReply: "So that's John for tomorrow at 9:30 AM. Shall I book it?",
-    }),
-    false,
-    "single-word confirmation after a question must NOT be dropped",
-  );
-  assert.equal(
-    shouldIgnoreBackchannel("okay", {
-      hasUserBuf: false,
-      isAiTalking: true,
-      isLlmGenerating: true,
-      lastAiReply: "Thank you for calling Demo Family Dental.",
-    }),
-    true,
-    "listening okay while AI is actively streaming is ignored",
-  );
-});
-
-test("memory context and new booking/tool schemas are wired into prompts and tools", async () => {
-  const { buildPrompt } = await import("../src/prompts");
-  const { DEFAULT_DEMO_SESSION } = await import("../src/apiClient");
-  const { TOOLS, toolsFor } = await import("../src/tools");
-
-  assert.ok("partOfDay" in TOOLS.get_available_slots.function.parameters.properties);
-  assert.ok("smsConsent" in TOOLS.book_slot.function.parameters.properties);
-  assert.ok("insurance" in TOOLS.book_slot.function.parameters.properties);
-  assert.ok(toolsFor("RECEPTION", false).some((t) => t.function.name === "save_patient_note"));
-
-  const prev = process.env.DEMO_MODE;
-  try {
-    process.env.DEMO_MODE = "0";
-    const p = buildPrompt({
-      ...DEFAULT_DEMO_SESSION,
-      memory: {
-        priorCallsCount: 2,
-        lastCallOutcome: "LEAD",
-        openInquiry: {
-          stage: "NEW",
-          stageLabel: "New inquiry",
-          interest: "Invisalign consult",
-          tags: ["Invisalign"],
-          recentNotes: ["Asked about monthly payments"],
-        },
-        hasNeedsReschedule: true,
-      },
-    });
-    assert.match(p, /Previous context memory/);
-    assert.match(p, /Invisalign consult/);
-    assert.match(p, /Asked about monthly payments/);
-    assert.match(p, /needs reschedule/i);
-  } finally {
-    if (prev === undefined) delete process.env.DEMO_MODE;
-    else process.env.DEMO_MODE = prev;
-  }
+test("v6: recall calls use the recall prompt, confirm identity first and mention the last visit", async () => {
+  const { buildPrompt, openingLine } = await import("../src/prompts");
+  const s: any = {
+    callId: "c3", purpose: "RECALL", patient: { firstName: "Ana", monthsSinceVisit: 9 }, services: [], providers: [],
+    clinic: { name: "Demo Family Dental", businessHours: {}, nowLocal: "Monday", todayISO: "2026-12-07" },
+  };
+  const p = buildPrompt(s);
+  assert.match(p, /due for a checkup/);
+  assert.match(p, /9 months/);
+  assert.match(p, /opt_out_calls/);
+  assert.match(openingLine(s), /Am I speaking with Ana\?/);
 });

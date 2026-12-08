@@ -10,11 +10,12 @@ import { clinicRouter } from "./routes/clinic";
 import { crmRouter } from "./routes/crm";
 import { internalRouter } from "./routes/internal";
 import { patientRouter } from "./routes/patient";
-import { slotsRouter } from "./routes/slots";
 import { webhookRouter } from "./routes/webhooks";
 import { integrationsRouter } from "./routes/integrations";
+import { setupRouter } from "./routes/setup";
 import { pool } from "./db";
 import { handleStripeEvent, stripe } from "./services/billing";
+import { handleRazorpayEvent, verifyWebhook as verifyRazorpay } from "./services/razorpay";
 import { alert } from "./lib/alerts";
 
 export function createApp() {
@@ -47,55 +48,39 @@ export function createApp() {
     }
   });
 
+  // Razorpay also signs the raw body
+  app.post("/webhooks/razorpay", express.raw({ type: "application/json", limit: "1mb" }), async (req, res) => {
+    if (!verifyRazorpay(req.body as Buffer, req.headers["x-razorpay-signature"] as string | undefined)) return res.status(400).json({ error: "Invalid signature" });
+    let event: any;
+    try { event = JSON.parse((req.body as Buffer).toString("utf8")); } catch { return res.status(400).json({ error: "Bad JSON" }); }
+    try {
+      await handleRazorpayEvent(event);
+      res.json({ received: true });
+    } catch (e) {
+      await alert("razorpay-webhook", `Razorpay webhook ${event?.event} failed: ${(e as Error).message}`);
+      res.status(500).json({ error: "Webhook handler failed" }); // Razorpay retries
+    }
+  });
+
   app.use(express.json({ limit: "1mb" }));
   app.use(express.urlencoded({ extended: false })); // Plivo webhooks are form-encoded
 
   // Webhooks + internal: server-to-server, no CORS
-  const publicWebhookLimiter = rateLimit({ windowMs: 60_000, limit: 600, standardHeaders: true, legacyHeaders: false });
-  const patientLinkLimiter = rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false });
-  app.use("/webhooks", publicWebhookLimiter, webhookRouter);
+  app.use("/webhooks", webhookRouter);
   app.use("/internal", internalRouter);
   // Public secure-link pages for patients (no login; token + check question)
-  app.use("/p", patientLinkLimiter, patientRouter);
+  app.use("/p", patientRouter);
 
-  const allowedOrigins = new Set(config.corsOrigins.filter((o) => o && o !== "*"));
-  try {
-    if (config.webAppUrl) allowedOrigins.add(new URL(config.webAppUrl).origin);
-  } catch { /* ignore invalid webAppUrl */ }
-  const allowAnyNonProd =
-    config.env !== "production" && (config.corsOrigins.includes("*") || config.corsOrigins.length === 0);
-
-  const browser = cors({
-    origin: (origin, callback) => {
-      // Allow non-browser requests (mobile, server-to-server, curl)
-      if (!origin || allowAnyNonProd || allowedOrigins.has(origin)) {
-        return callback(null, true);
-      }
-      if (config.env !== "production") {
-        try {
-          const parsed = new URL(origin);
-          if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
-            return callback(null, true);
-          }
-        } catch { /* invalid origin rejected */ }
-      }
-      callback(null, false);
-    },
-    credentials: false,
-    maxAge: 600,
-  });
-  app.use(browser);
-  app.options("*", browser);
-
+  const browser = cors({ origin: config.env === "production" ? config.corsOrigins : true, credentials: false, maxAge: 600 });
   // Broad per-IP limit for the dashboard/app API (login has its own, stricter limit)
   const apiLimiter = rateLimit({ windowMs: 60_000, limit: Number(process.env.API_RATE_LIMIT ?? 600), standardHeaders: true, legacyHeaders: false });
   app.use(["/api", "/admin", "/auth"], apiLimiter);
-  app.use("/auth", authRouter);
-  app.use("/api/crm", crmRouter);
-  app.use("/api/integrations", integrationsRouter);
-  app.use("/api/slots", slotsRouter);
-  app.use("/api", clinicRouter);
-  app.use("/admin", adminRouter);
+  app.use("/auth", browser, authRouter);
+  app.use("/api/crm", browser, crmRouter);
+  app.use("/api/integrations", browser, integrationsRouter);
+  app.use("/api/setup", browser, setupRouter);
+  app.use("/api", browser, clinicRouter);
+  app.use("/admin", browser, adminRouter);
 
   // Liveness: the process is up. Readiness: the database answers too (point uptime monitors here).
   app.get("/health", (_req, res) => res.json({ ok: true }));

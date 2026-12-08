@@ -77,9 +77,8 @@ const xml = (res: Response, body: string) => res.type("application/xml").send(bo
 app.all("/plivo/answer", rateLimit(120), (req, res) => {
   if (!verified(req)) return void res.status(401).send("Bad signature");
   const p = params(req);
-  const callUuid = str(p.CallUUID).trim();
-  if (!callUuid || callUuid.length > 128) return void res.status(400).send("Missing or invalid CallUUID");
-  if (PENDING.size > 2000) return void res.status(503).send("Server busy");
+  const callUuid = str(p.CallUUID);
+  if (!callUuid) return void res.status(400).send("Missing CallUUID");
   const token = crypto.randomBytes(16).toString("hex");
   const info: Pending = { direction: "INBOUND", from: str(p.From), to: str(p.To), at: Date.now(), token };
   // Fetch the clinic + caller session now, while Plivo is still connecting the audio
@@ -94,12 +93,9 @@ app.all("/plivo/answer", rateLimit(120), (req, res) => {
 app.all("/plivo/outbound-answer", rateLimit(120), (req, res) => {
   if (!verified(req)) return void res.status(401).send("Bad signature");
   const p = params(req);
-  const callUuid = str(p.CallUUID).trim();
-  const taskId = str(p.task).trim();
-  if (!callUuid || callUuid.length > 128 || !taskId || taskId.length > 128) {
-    return void res.status(400).send("Missing or invalid CallUUID/task");
-  }
-  if (PENDING.size > 2000) return void res.status(503).send("Server busy");
+  const callUuid = str(p.CallUUID);
+  const taskId = str(p.task);
+  if (!callUuid || !taskId) return void res.status(400).send("Missing CallUUID/task");
   const token = crypto.randomBytes(16).toString("hex");
   const info: Pending = { direction: "OUTBOUND", from: str(p.From), to: str(p.To), taskId, at: Date.now(), token };
   info.session = api.startCall("OUTBOUND", info.from, info.to, callUuid, taskId);
@@ -158,76 +154,20 @@ app.post("/outbound/start", async (req, res) => {
   }
 });
 
-app.get("/", (_req, res) => {
-  res.json({
-    service: "dental-ai-voice",
-    status: "online",
-    health: "/health",
-    ready: "/ready",
-  });
-});
-
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
 app.get("/ready", async (_req, res) => {
-  const apiCheck = await api.apiReady();
-  const ok = !!(config.deepgram.apiKey && config.llm.apiKey && config.plivo.authId && config.plivo.authToken && apiCheck.ok);
-  if (!ok) {
-    log.warn("readiness check failed", {
-      deepgram: !!config.deepgram.apiKey,
-      llm: !!config.llm.apiKey,
-      plivo: !!(config.plivo.authId && config.plivo.authToken),
-      api: apiCheck.ok,
-      error: apiCheck.error,
-    });
-  }
-  res.status(ok ? 200 : 503).json({ ok });
+  const checks = {
+    deepgram_key: !!config.deepgram.apiKey,
+    llm_key: !!config.llm.apiKey,
+    plivo_keys: !!(config.plivo.authId && config.plivo.authToken),
+    api: await api.apiReady(),
+  };
+  const ok = Object.values(checks).every(Boolean);
+  res.status(ok ? 200 : 503).json({ ok, activeCalls: ACTIVE.size, ...checks });
 });
 
-const PUBLIC_PROXY_ALLOWLIST = /^\/(?:webhooks\/plivo\/|p\/|health(?:$|\?))/;
-const HOP_BY_HOP_HEADERS = new Set([
-  "host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-  "te", "trailer", "transfer-encoding", "upgrade", "content-length", "x-internal-key",
-]);
-
-// Proxy strictly allowlisted public non-voice routes (/webhooks/plivo/*, /p/*, /health) to the Node API
-app.use(async (req, res) => {
-  const rawUrl = req.originalUrl || req.url || "/";
-  // Block protocol-relative URLs (//host), backslashes, and non-public/internal paths to prevent SSRF & /internal bypass
-  if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.includes("\\") || !PUBLIC_PROXY_ALLOWLIST.test(rawUrl)) {
-    return res.status(404).send("Not found");
-  }
-  try {
-    const apiBase = new URL(config.apiUrl);
-    const target = new URL(rawUrl, apiBase);
-    if (target.origin !== apiBase.origin) {
-      return res.status(404).send("Not found");
-    }
-    const headers = new Headers();
-    for (const [k, v] of Object.entries(req.headers)) {
-      if (HOP_BY_HOP_HEADERS.has(k.toLowerCase()) || !v) continue;
-      headers.set(k, Array.isArray(v) ? v.join(", ") : v);
-    }
-    const body = req.method !== "GET" && req.method !== "HEAD"
-      ? (typeof req.body === "object" ? JSON.stringify(req.body) : req.body)
-      : undefined;
-
-    const apiRes = await fetch(target.toString(), {
-      method: req.method,
-      headers,
-      body,
-      signal: AbortSignal.timeout(15_000),
-    });
-    res.status(apiRes.status);
-    apiRes.headers.forEach((v, k) => {
-      if (!HOP_BY_HOP_HEADERS.has(k.toLowerCase())) res.setHeader(k, v);
-    });
-    const buf = Buffer.from(await apiRes.arrayBuffer());
-    return res.send(buf);
-  } catch {
-    return res.status(502).send("Bad gateway");
-  }
-});
+app.use((_req, res) => res.status(404).send("Not found"));
 
 // ---------------- media WebSocket ----------------
 
@@ -269,24 +209,8 @@ function onMedia(ws: WebSocket, callUuid: string, info: Pending) {
 
 if (require.main === module) {
   server.listen(config.port, () => {
-    log.info(`voice agent listening on :${config.port}`, {
-      env: config.env,
-      llm: config.llm.provider,
-      model: config.llm.model,
-      apiUrl: config.apiUrl,
-      publicUrl: config.publicUrl,
-    });
+    log.info(`voice agent listening on :${config.port}`, { env: config.env, llm: config.llm.provider, model: config.llm.model });
     warmFillers(); // "let me check…" phrases ready before the first call
-    void api.apiReady().then((r) => {
-      if (r.ok) {
-        log.info("API connectivity verified (calls & transcripts will save to Neon)", { apiUrl: config.apiUrl });
-      } else {
-        log.error("API connectivity FAILED — calls will NOT save to Neon until API_URL/INTERNAL_API_KEY is fixed!", {
-          apiUrl: config.apiUrl,
-          error: r.error,
-        });
-      }
-    });
   });
   const stop = () => {
     log.info("shutting down: finishing active calls");
@@ -295,12 +219,6 @@ if (require.main === module) {
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
-  process.on("unhandledRejection", (err) => {
-    log.error("unhandledRejection", { err: (err as Error)?.message ?? String(err) });
-  });
-  process.on("uncaughtException", (err) => {
-    log.error("uncaughtException", { err: err?.message, stack: err?.stack });
-  });
 }
 
 export { app, server, PENDING };

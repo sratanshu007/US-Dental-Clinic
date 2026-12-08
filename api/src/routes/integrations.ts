@@ -7,7 +7,9 @@ import { audit } from "../lib/audit";
 import { encrypt } from "../lib/crypto";
 import { ah, badRequest } from "../lib/http";
 import { clinicScope, requireAuth, requireRole } from "../middleware/auth";
+import { config } from "../config";
 import { createCheckout, createPortal, usageSummary } from "../services/billing";
+import { createSubscriptionLink, razorpayEnabled } from "../services/razorpay";
 import { planOf, PLANS } from "../services/plans";
 import { pullBusy, pushAppointment, testConnection } from "../services/pms";
 import { getClinic } from "../services/scheduling";
@@ -23,7 +25,9 @@ integrationsRouter.get("/billing", ah(async (req, res) => {
   res.json({
     usage: await usageSummary(clinic),
     plans: PLANS,
-    current: { plan: clinic.plan, ...planOf(clinic), billingStatus: clinic.billingStatus, hasCard: !!clinic.stripeSubscriptionId },
+    current: { plan: clinic.plan, ...planOf(clinic), billingStatus: clinic.billingStatus, hasCard: !!(clinic.stripeSubscriptionId || clinic.razorpaySubscriptionId),
+      billingProvider: clinic.stripeSubscriptionId ? "stripe" : clinic.razorpaySubscriptionId ? "razorpay" : null },
+    providers: { stripe: !!config.stripe.secretKey, razorpay: razorpayEnabled() },
     history: history.sort((a, b) => b.period.localeCompare(a.period)).slice(0, 12),
   });
 }));
@@ -38,6 +42,15 @@ integrationsRouter.post("/billing/checkout", ah(async (req, res) => {
   // Founding / waived setup is decided by Deific (super admin), not by the clinic
   if (b.setup === "NONE" && req.user!.role !== "SUPER_ADMIN") b.setup = "STANDARD";
   res.json(await createCheckout(clinic, b));
+}));
+
+/** Razorpay subscription link for the chosen plan (owner pays by card; webhooks keep the status in sync). */
+integrationsRouter.post("/billing/razorpay", ah(async (req, res) => {
+  const clinic = await getClinic(clinicScope(req));
+  const b = z.object({ plan: z.enum(["STARTER", "GROWTH", "PRO"]), email: z.string().email().optional() }).parse(req.body);
+  const out = await createSubscriptionLink(clinic, b.plan, b.email);
+  await audit(req, { action: "BILLING_LINK", clinicId: clinic.id, meta: { provider: "razorpay", plan: b.plan } });
+  res.json(out);
 }));
 
 integrationsRouter.post("/billing/portal", ah(async (req, res) => {

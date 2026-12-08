@@ -6,9 +6,8 @@
 //    SMS bodies) are additionally encrypted in the app (AES-256-GCM) — columns ending in "Enc".
 
 import { createId } from "@paralleldrive/cuid2";
-import { relations, sql } from "drizzle-orm";
 import {
-  pgTable, pgEnum, text, integer, boolean, timestamp, jsonb, index, uniqueIndex, date, time, check,
+  pgTable, pgEnum, text, integer, boolean, timestamp, jsonb, index, uniqueIndex,
 } from "drizzle-orm/pg-core";
 
 const id = () => text("id").primaryKey().$defaultFn(() => createId());
@@ -18,11 +17,11 @@ const updatedAt = () =>
 
 export const roleEnum = pgEnum("role", ["SUPER_ADMIN", "CLINIC_OWNER", "CLINIC_STAFF"]);
 export const apptStatusEnum = pgEnum("appointment_status", [
-  "BOOKED", "CONFIRMED", "SHOWED", "NO_SHOW", "CANCELLED", "RESCHEDULED", "NEEDS_RESCHEDULE",
+  "BOOKED", "CONFIRMED", "SHOWED", "NO_SHOW", "CANCELLED", "RESCHEDULED",
 ]);
 export const bookingSourceEnum = pgEnum("booking_source", ["AI_CALL", "AI_OUTBOUND", "SMS", "STAFF"]);
 export const callDirectionEnum = pgEnum("call_direction", ["INBOUND", "OUTBOUND"]);
-export const callPurposeEnum = pgEnum("call_purpose", ["RECEPTION", "NO_SHOW_REBOOK", "FEEDBACK"]);
+export const callPurposeEnum = pgEnum("call_purpose", ["RECEPTION", "NO_SHOW_REBOOK", "FEEDBACK", "RECALL"]);
 export const taskStatusEnum = pgEnum("task_status", ["PENDING", "IN_PROGRESS", "DONE", "FAILED", "CANCELLED"]);
 // CRM pipeline stages
 export const leadStatusEnum = pgEnum("lead_status", ["NEW", "CONTACTED", "APPT", "PLAN", "WON", "LOST"]);
@@ -51,7 +50,6 @@ export const clinics = pgTable("clinics", {
   website: text("website"),
   businessHours: jsonb("business_hours").$type<BusinessHours>().notNull(),
   slotMinutes: integer("slot_minutes").notNull().default(30),
-  slotWindowDays: integer("slot_window_days").notNull().default(7),
   aiEnabled: boolean("ai_enabled").notNull().default(true),
   aiGreeting: text("ai_greeting"),
   aiExtraInstructions: text("ai_extra_instructions"), // insurance, parking, pricing policy...
@@ -73,6 +71,21 @@ export const clinics = pgTable("clinics", {
   retentionDays: integer("retention_days").notNull().default(90),
   // Texts go out only for a booked appointment (confirmation + reminders). No "we missed you" / feedback texts.
   smsOnlyBooked: boolean("sms_only_booked").notNull().default(true),
+  // v5: what the AI may say about insurance, clinic-specific booking rules, review link, recordings, missed-call texts
+  insuranceAccepted: text("insurance_accepted"), // e.g. "Delta Dental, Cigna, MetLife (in network). Aetna out of network."
+  clinicRules: text("clinic_rules"), // e.g. "New-patient emergencies go to staff. Dr. Carter doesn't do implants on Fridays."
+  googleReviewUrl: text("google_review_url"), // sent after a 4-5 star feedback, if the patient agreed to texts
+  recordCalls: boolean("record_calls").notNull().default(true),
+  missedCallTextBack: boolean("missed_call_text_back").notNull().default(false),
+  // v6: recall calls (Growth+), Spanish (Pro), Razorpay billing, setup wizard
+  recallEnabled: boolean("recall_enabled").notNull().default(false),
+  recallMonths: integer("recall_months").notNull().default(6),
+  recallDailyLimit: integer("recall_daily_limit").notNull().default(25),
+  spanishEnabled: boolean("spanish_enabled").notNull().default(false),
+  razorpaySubscriptionId: text("razorpay_subscription_id"),
+  setupProgress: jsonb("setup_progress").$type<Record<string, boolean>>().notNull().default({}),
+  setupCompletedAt: timestamp("setup_completed_at", { withTimezone: true }),
+  tenDlcInfo: jsonb("ten_dlc_info").$type<Record<string, string>>(),
   active: boolean("active").notNull().default(true),
   // Plan + billing
   plan: planEnum("plan").notNull().default("GROWTH"),
@@ -150,6 +163,24 @@ export const services = pgTable("services", {
   active: boolean("active").notNull().default(true),
 });
 
+export const clinicSlots = pgTable(
+  "clinic_slots",
+  {
+    id: id(),
+    clinicId: text("clinic_id").notNull().references(() => clinics.id, { onDelete: "cascade" }),
+    date: text("date").notNull(), // YYYY-MM-DD in clinic timezone
+    time: text("time").notNull(), // HH:mm (24h) in clinic timezone
+    capacity: integer("capacity").notNull().default(2),
+    isOpen: boolean("is_open").notNull().default(true),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    uniqueIndex("clinic_slots_clinic_date_time_idx").on(t.clinicId, t.date, t.time),
+    index("clinic_slots_clinic_date_idx").on(t.clinicId, t.date),
+  ],
+);
+
 export const patients = pgTable("patients", {
   id: id(),
   clinicId: text("clinic_id").notNull().references(() => clinics.id),
@@ -170,25 +201,12 @@ export const patients = pgTable("patients", {
   dobEnc: text("dob_enc"),
   insuranceEnc: text("insurance_enc"), // "Carrier / member name" as the caller said it
   pmsPatNum: integer("pms_pat_num"),
+  lastVisitAt: timestamp("last_visit_at", { withTimezone: true }), // set when a visit is marked "came", or imported
+  recallLastAt: timestamp("recall_last_at", { withTimezone: true }), // last recall call/text, so we don't repeat too soon
   notesEnc: text("notes_enc"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 }, (t) => [uniqueIndex("patients_clinic_phone").on(t.clinicId, t.phone)]);
-
-export const slots = pgTable("slots", {
-  id: id(),
-  clinicId: text("clinic_id").notNull().references(() => clinics.id),
-  slotDate: date("slot_date", { mode: "string" }).notNull(),
-  startTime: time("start_time", { precision: 0 }).notNull(),
-  capacity: integer("capacity").notNull().default(1),
-  isOpen: boolean("is_open").notNull().default(true),
-  createdAt: createdAt(),
-  updatedAt: updatedAt(),
-}, (t) => [
-  uniqueIndex("slots_clinic_date_time").on(t.clinicId, t.slotDate, t.startTime),
-  index("slots_clinic_date").on(t.clinicId, t.slotDate),
-  check("slots_capacity_range", sql`${t.capacity} >= 1 AND ${t.capacity} <= 20`),
-]);
 
 export const appointments = pgTable("appointments", {
   id: id(),
@@ -196,8 +214,6 @@ export const appointments = pgTable("appointments", {
   patientId: text("patient_id").notNull().references(() => patients.id),
   providerId: text("provider_id").references(() => providers.id),
   serviceId: text("service_id").references(() => services.id),
-  slotId: text("slot_id").references(() => slots.id, { onDelete: "set null" }),
-  patientName: text("patient_name"),
   startAt: timestamp("start_at", { withTimezone: true }).notNull(),
   endAt: timestamp("end_at", { withTimezone: true }).notNull(),
   status: apptStatusEnum("status").notNull().default("BOOKED"),
@@ -212,10 +228,7 @@ export const appointments = pgTable("appointments", {
   pmsError: text("pms_error"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}, (t) => [
-  index("appointments_clinic_start").on(t.clinicId, t.startAt),
-  index("appointments_slot_id").on(t.slotId),
-]);
+}, (t) => [index("appointments_clinic_start").on(t.clinicId, t.startAt)]);
 
 export const calls = pgTable("calls", {
   id: id(),
@@ -238,6 +251,11 @@ export const calls = pgTable("calls", {
   verifiedPatientId: text("verified_patient_id"),
   verifiedAt: timestamp("verified_at", { withTimezone: true }),
   verifyAttempts: integer("verify_attempts").notNull().default(0),
+  // v5: call quality (slow replies, failed lookups) and the encrypted recording file
+  qualityJson: jsonb("quality_json").$type<Record<string, number>>(),
+  needsReview: boolean("needs_review").notNull().default(false),
+  recordingPath: text("recording_path"),
+  recordingSeconds: integer("recording_seconds"),
 }, (t) => [index("calls_clinic_started").on(t.clinicId, t.startedAt)]);
 
 /** CRM contact / deal. Every AI inquiry lands here. */
@@ -385,11 +403,11 @@ export const usagePeriods = pgTable("usage_periods", {
 export type Clinic = typeof clinics.$inferSelect;
 export type User = typeof users.$inferSelect;
 export type Patient = typeof patients.$inferSelect;
-export type Slot = typeof slots.$inferSelect;
 export type Appointment = typeof appointments.$inferSelect;
 export type Lead = typeof leads.$inferSelect;
 
 // ---------------- relations (for db.query ... with) ----------------
+import { relations } from "drizzle-orm";
 
 /**
  * Secure links sent by SMS in LINK mode. The token itself is never stored, only its SHA-256.
@@ -413,7 +431,7 @@ export const patientLinks = pgTable("patient_links", {
 }, (t) => [index("patient_links_patient").on(t.patientId)]);
 
 export const clinicsRelations = relations(clinics, ({ many }) => ({
-  users: many(users), providers: many(providers), services: many(services), patients: many(patients), slots: many(slots),
+  users: many(users), providers: many(providers), services: many(services), patients: many(patients),
 }));
 export const usersRelations = relations(users, ({ one, many }) => ({
   clinic: one(clinics, { fields: [users.clinicId], references: [clinics.id] }),
@@ -423,22 +441,19 @@ export const sessionsRelations = relations(sessions, ({ one }) => ({ user: one(u
 export const pushTokensRelations = relations(pushTokens, ({ one }) => ({ user: one(users, { fields: [pushTokens.userId], references: [users.id] }) }));
 export const providersRelations = relations(providers, ({ one }) => ({ clinic: one(clinics, { fields: [providers.clinicId], references: [clinics.id] }) }));
 export const servicesRelations = relations(services, ({ one }) => ({ clinic: one(clinics, { fields: [services.clinicId], references: [clinics.id] }) }));
+export const clinicSlotsRelations = relations(clinicSlots, ({ one }) => ({ clinic: one(clinics, { fields: [clinicSlots.clinicId], references: [clinics.id] }) }));
 export const patientsRelations = relations(patients, ({ one, many }) => ({
   clinic: one(clinics, { fields: [patients.clinicId], references: [clinics.id] }),
   appointments: many(appointments), calls: many(calls), feedback: many(feedback), leads: many(leads),
-}));
-export const slotsRelations = relations(slots, ({ one, many }) => ({
-  clinic: one(clinics, { fields: [slots.clinicId], references: [clinics.id] }),
-  appointments: many(appointments),
 }));
 export const appointmentsRelations = relations(appointments, ({ one }) => ({
   clinic: one(clinics, { fields: [appointments.clinicId], references: [clinics.id] }),
   patient: one(patients, { fields: [appointments.patientId], references: [patients.id] }),
   provider: one(providers, { fields: [appointments.providerId], references: [providers.id] }),
   service: one(services, { fields: [appointments.serviceId], references: [services.id] }),
-  slot: one(slots, { fields: [appointments.slotId], references: [slots.id] }),
 }));
 export const callsRelations = relations(calls, ({ one }) => ({
+  clinic: one(clinics, { fields: [calls.clinicId], references: [clinics.id] }),
   patient: one(patients, { fields: [calls.patientId], references: [patients.id] }),
   appointment: one(appointments, { fields: [calls.appointmentId], references: [appointments.id] }),
 }));

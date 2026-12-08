@@ -6,7 +6,7 @@ import { maskPhone } from "../lib/phone";
 
 import { sendMessage } from "../lib/plivo";
 
-export type SmsPurpose = "REMINDER" | "CONFIRMED" | "FEEDBACK_REQUEST" | "NO_SHOW" | "OPT_OUT" | "REPLY" | "BOOKED";
+export type SmsPurpose = "REMINDER" | "CONFIRMED" | "FEEDBACK_REQUEST" | "NO_SHOW" | "OPT_OUT" | "REPLY" | "BOOKED" | "MISSED_CALL" | "REVIEW" | "RECALL";
 
 const OPT_OUT_FOOTER = " Reply STOP to opt out.";
 

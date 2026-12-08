@@ -1,1 +1,0 @@
-ALTER TABLE "appointments" ADD COLUMN "patient_name" text;

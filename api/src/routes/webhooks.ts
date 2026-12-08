@@ -12,6 +12,7 @@ import { speakable } from "../lib/time";
 import { requestReschedule } from "../services/crm";
 import { notifyClinic } from "../services/notify";
 import { setAppointmentStatus, upsertPatient } from "../services/scheduling";
+import { maybeAskForReview } from "../services/reviews";
 import { sendSms } from "../services/sms";
 
 export const webhookRouter = Router();
@@ -110,7 +111,9 @@ webhookRouter.post("/plivo/sms", ah(async (req, res) => {
       clinicId: clinic.id, patientId: patient.id, appointmentId: lastSeen?.id, rating, commentEnc: encrypt(m[2] || null), channel: "SMS",
     });
     if (rating <= 3) await notifyClinic(clinic.id, "FEEDBACK", "Low feedback score", `A patient rated their visit ${rating}/5 by text.`, "/feedback");
-    await sendSms(clinic, patient, "Thank you for your feedback!", "REPLY", { skipConsentCheck: true });
+    // 4-5 stars + a review link set: the review request doubles as the thank-you
+    const asked = await maybeAskForReview(clinic, patient.id, rating);
+    if (!asked) await sendSms(clinic, patient, "Thank you for your feedback!", "REPLY", { skipConsentCheck: true });
     return res.status(200).send("ok");
   }
 

@@ -13,14 +13,13 @@ export async function notifyClinic(
   body: string,
   link?: string,
 ) {
-  const [, rows] = await Promise.all([
-    db.insert(schema.notifications).values({ clinicId, type, title, body, link }),
-    db
-      .select({ token: schema.pushTokens.token })
-      .from(schema.pushTokens)
-      .innerJoin(schema.users, eq(schema.users.id, schema.pushTokens.userId))
-      .where(and(eq(schema.users.clinicId, clinicId), eq(schema.users.active, true))),
-  ]);
+  await db.insert(schema.notifications).values({ clinicId, type, title, body, link });
+
+  const rows = await db
+    .select({ token: schema.pushTokens.token })
+    .from(schema.pushTokens)
+    .innerJoin(schema.users, eq(schema.users.id, schema.pushTokens.userId))
+    .where(and(eq(schema.users.clinicId, clinicId), eq(schema.users.active, true)));
 
   if (rows.length) await sendExpoPush(rows.map((r) => r.token), title, body, { type, link });
 }

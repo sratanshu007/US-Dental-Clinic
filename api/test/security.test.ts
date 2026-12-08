@@ -155,7 +155,7 @@ test("plans: Starter gets an upgrade prompt for the CRM; Growth gets it", async 
   const dash = await call("GET", "/api/dashboard", undefined, l.json.accessToken);
   assert.equal(dash.json.plan.name, "Starter");
   assert.equal(dash.json.plan.features.crm, false);
-  assert.equal(dash.json.plan.limits.minutes, 1000);
+  assert.equal(dash.json.plan.limits.minutes, 1500);
   await db.update(schema.clinics).set({ plan: "GROWTH" }).where(eq(schema.clinics.id, clinicId));
   const ok = await call("GET", "/api/crm/summary", undefined, l.json.accessToken);
   assert.equal(ok.status, 200);

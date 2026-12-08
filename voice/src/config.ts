@@ -8,41 +8,17 @@ function req(name: string): string {
 }
 const env = (name: string, fallback = "") => process.env[name] ?? fallback;
 
-export function normalizeUrl(url: string): string {
-  if (!url) return "";
-  const trimmed = url.trim().replace(/\/$/, "");
-  // Always respect explicit http:// or https:// scheme (critical for http://127.0.0.1:4010, VPS internal URLs, etc.)
-  if (/^https?:\/\//i.test(trimmed)) {
-    return trimmed;
-  }
-  const bare = trimmed.split("/")[0];
-  if (
-    bare.startsWith("localhost") ||
-    bare.startsWith("127.0.0.1") ||
-    bare.startsWith("0.0.0.0") ||
-    !bare.includes(".")
-  ) {
-    return `http://${trimmed}`;
-  }
-  return `https://${trimmed}`;
-}
-
-const rawPublicUrl = env("PUBLIC_URL") || env("RENDER_EXTERNAL_URL") || "http://127.0.0.1:7860";
-const rawApiUrl = env("API_URL") || env("BACKEND_API_URL") || "http://127.0.0.1:4010";
-export const hasExplicitApiUrl = !!(env("API_URL") || env("BACKEND_API_URL"));
-
-// Strictly pinned to OpenAI gpt-4o-mini - no fallback models or alternate providers
-const llmApiKey = env("OPENAI_API_KEY");
-const llmBaseUrl = "https://api.openai.com/v1";
-const llmModel = "gpt-4o-mini";
-const summaryModel = "gpt-4o-mini";
+const LLM_BASES: Record<string, string> = { openai: "https://api.openai.com/v1", xai: "https://api.x.ai/v1" };
+const llmProvider = env("LLM_PROVIDER", "openai").toLowerCase();
+const llmModel = env("OPENAI_MODEL", llmProvider === "openai" ? "gpt-4o-mini" : "");
+if (!llmModel) throw new Error("Set OPENAI_MODEL to the model name from your provider's console (e.g. a Grok model for xAI)");
 
 export const config = {
   env: env("NODE_ENV", "development"),
   port: Number(env("PORT", "7860")),
   // Public HTTPS URL of THIS service (Plivo calls it), e.g. https://voice.yourdomain.com
-  publicUrl: normalizeUrl(rawPublicUrl),
-  apiUrl: normalizeUrl(rawApiUrl),
+  publicUrl: env("PUBLIC_URL", "http://localhost:7860").replace(/\/$/, ""),
+  apiUrl: env("API_URL", "http://localhost:4000").replace(/\/$/, ""),
   internalApiKey: req("INTERNAL_API_KEY"),
 
   plivo: {
@@ -53,34 +29,45 @@ export const config = {
   },
 
   llm: {
-    provider: "openai",
-    apiKey: llmApiKey,
-    baseUrl: llmBaseUrl,
+    provider: llmProvider,
+    apiKey: env("OPENAI_API_KEY") || env("XAI_API_KEY"),
+    baseUrl: (env("OPENAI_BASE_URL") || LLM_BASES[llmProvider] || LLM_BASES.openai).replace(/\/$/, ""),
     model: llmModel,
-    summaryModel,
+    summaryModel: env("SUMMARY_MODEL", llmModel),
     temperature: Number(env("LLM_TEMPERATURE", "0.4")),
-    // Phone replies are short; keeps answers to 1-2 sentences while safely allowing full tool call JSON
-    maxTokens: Number(env("LLM_MAX_TOKENS", "220")),
+    // Phone replies are short; a low cap also keeps the model fast
+    maxTokens: Number(env("LLM_MAX_TOKENS", "150")),
   },
 
   deepgram: {
     apiKey: env("DEEPGRAM_API_KEY"),
     // Overridable for tests / regional endpoints
     wsUrl: env("DEEPGRAM_WS_URL", "wss://api.deepgram.com/v1/listen"),
-    ttsWsUrl: env("DEEPGRAM_TTS_WS_URL"),
     apiUrl: env("DEEPGRAM_API_URL", "https://api.deepgram.com/v1"),
     sttModel: env("DEEPGRAM_STT_MODEL", "nova-3"),
-    sttLanguage: env("DEEPGRAM_STT_LANGUAGE", "en"),
-    voice: env("DEEPGRAM_VOICE", "aura-2-thalia-en"),
-    // Silence (ms) that ends the caller's turn — 650 ms avoids cutting callers off mid-thought
-    endpointingMs: Number(env("ENDPOINTING_MS", "650")),
-    // Extra wait when the caller seems mid-sentence ("my name is...", "um", "and") or reading a phone number
+    voice: env("DEEPGRAM_VOICE", "flux-sienna-en"),
+    // Pro plan Spanish clinics: an Aura-2 voice that switches between English and Spanish in one reply
+    // (Deepgram's code-switching voices: aquila, carina, diana, javier, selena)
+    spanishVoice: env("SPANISH_VOICE", "aura-2-selena-es"),
+    // Caller language: "en" for US clinics (most accurate), "multi" for English + Spanish callers
+    language: env("STT_LANGUAGE", "en"),
+    // Silence (ms) that ends the caller's turn. Too low and the AI talks over people who pause to think.
+    endpointingMs: Number(env("ENDPOINTING_MS", "600")),
+    // Extra wait when the caller seems mid-sentence ("my name is...", "um", "and")
     incompleteWaitMs: Number(env("INCOMPLETE_WAIT_MS", "1000")),
-    // Off by default (0 or >= 60000) so the AI never talks over the caller with unprompted "Mm-hmm"
+    // If no reply audio has started this long after the caller stopped, say a quick "Mm-hmm." (0 = off).
+    // Off by default: on real calls it can sound like the AI is cutting in.
     thinkingAckMs: Number(env("THINKING_ACK_MS", "0")),
   },
 
-  demoMode: env("DEMO_MODE") === "1" || env("DEMO_MODE").toLowerCase() === "true",
+  // A lookup (availability, booking...) that takes longer than this is treated as failed, and the AI offers a callback
+  toolTimeoutMs: Number(env("TOOL_TIMEOUT_MS", "6000")),
+  // Call quality alerts: a reply slower than this, or silence longer than this, marks the call for review
+  quality: {
+    slowReplyMs: Number(env("SLOW_REPLY_MS", "2500")),
+    deadAirMs: Number(env("DEAD_AIR_MS", "4000")),
+  },
+
   maxCallSeconds: Number(env("MAX_CALL_SECONDS", "900")),
   logLevel: env("LOG_LEVEL", "info"),
 };

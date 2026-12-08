@@ -17,6 +17,9 @@ RUN npm ci --omit=dev && npm i drizzle-kit --no-save && npm cache clean --force
 COPY --from=build --chown=node:node /app/dist ./dist
 COPY --chown=node:node drizzle ./drizzle
 COPY --chown=node:node drizzle.config.ts ./
+# Encrypted call recordings: a Docker volume is mounted here; it takes this owner and mode on first use
+RUN mkdir -p /data/recordings && chown -R node:node /data && chmod 700 /data/recordings
+ENV RECORDINGS_DIR=/data/recordings
 USER node
 EXPOSE 4000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD wget -qO- http://localhost:4000/health || exit 1

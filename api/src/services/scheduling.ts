@@ -23,14 +23,6 @@ export interface Slot {
   providerName: string | null;
 }
 
-export interface SessionSlot {
-  startAt: string;
-  when: string;
-  partOfDay: "morning" | "afternoon" | "evening";
-  providerId: string | null;
-  providerName: string | null;
-}
-
 /** db or a transaction: queries inside a booking transaction must use the same connection (no pool deadlock). */
 export type Q = Pick<typeof db, "query" | "insert" | "update" | "delete" | "select" | "execute">;
 
@@ -51,115 +43,102 @@ async function serviceDuration(clinic: Clinic, serviceId?: string | null, q: Q =
 
 const overlaps = (aStart: Date, aEnd: Date, bStart: Date, bEnd: Date) => aStart < bEnd && bStart < aEnd;
 
-interface BusyBlock {
-  id: string;
-  providerId: string | null;
-  startAt: Date;
-  endAt: Date;
-}
-
-interface InternalSlot extends Slot {
-  freeProviders: Array<{ id: string; name: string }>;
-}
-
-async function loadScheduleContext(opts: {
-  clinic: Clinic;
-  rangeStart: Date;
-  rangeEnd: Date;
+/** Free slots for one local date. With providers: a slot is free if any (or the chosen) provider is free. */
+export async function getAvailability(opts: {
+  clinicId: string;
+  date: string; // YYYY-MM-DD in clinic time
+  serviceId?: string | null;
   providerId?: string | null;
-  providersOverride?: Array<{ id: string; name: string }>;
   excludeAppointmentId?: string;
-}, q: Q = db) {
-  const { clinic, rangeStart, rangeEnd, excludeAppointmentId } = opts;
-  const fetchProviders = () =>
-    opts.providersOverride
-      ? Promise.resolve(opts.providersOverride)
-      : q.query.providers.findMany({
-          where: and(eq(schema.providers.clinicId, clinic.id), eq(schema.providers.active, true)),
-        });
-  const fetchRangeAppts = () =>
-    q.query.appointments.findMany({
-      where: and(
-        eq(schema.appointments.clinicId, clinic.id),
-        lt(schema.appointments.startAt, rangeEnd),
-        gte(schema.appointments.endAt, rangeStart),
-      ),
-      columns: { id: true, status: true, providerId: true, startAt: true, endAt: true, pmsAptNum: true },
-    });
-  const fetchPmsBusy = () =>
-    q.query.pmsBusyBlocks.findMany({
-      where: and(
-        eq(schema.pmsBusyBlocks.clinicId, clinic.id),
-        lt(schema.pmsBusyBlocks.startAt, rangeEnd),
-        gte(schema.pmsBusyBlocks.endAt, rangeStart),
-      ),
-    });
-  const fetchExcluded = () =>
-    excludeAppointmentId
-      ? q.query.appointments.findFirst({ where: eq(schema.appointments.id, excludeAppointmentId), columns: { pmsAptNum: true } })
-      : Promise.resolve(null);
+}, q: Q = db): Promise<Slot[]> {
+  const clinic = await getClinic(opts.clinicId, q);
+  const tz = clinic.timezone;
+  const duration = await serviceDuration(clinic, opts.serviceId, q);
+  const windows = openWindows(clinic.businessHours, opts.date, tz);
+  if (!windows.length) return [];
 
-  // A Drizzle transaction (`q !== db`) shares one PoolClient — run queries sequentially on `tx` to avoid pg concurrent-query warnings;
-  // on the top-level pool (`q === db`), run in parallel.
-  let providersRaw: Array<{ id: string; name: string }>;
-  let rangeAppts: Awaited<ReturnType<typeof fetchRangeAppts>>;
-  let pmsBusy: Awaited<ReturnType<typeof fetchPmsBusy>>;
-  let excludedRow: Awaited<ReturnType<typeof fetchExcluded>>;
-  if (q === db) {
-    [providersRaw, rangeAppts, pmsBusy, excludedRow] = await Promise.all([
-      fetchProviders(),
-      fetchRangeAppts(),
-      fetchPmsBusy(),
-      fetchExcluded(),
-    ]);
-  } else {
-    providersRaw = await fetchProviders();
-    rangeAppts = await fetchRangeAppts();
-    pmsBusy = await fetchPmsBusy();
-    excludedRow = await fetchExcluded();
-  }
+  const dayStart = DateTime.fromISO(opts.date, { zone: tz }).startOf("day");
+  const dayEnd = dayStart.plus({ days: 1 });
 
-  const providers = opts.providerId
-    ? providersRaw.filter((p) => p.id === opts.providerId)
-    : providersRaw;
+  let providers = await q.query.providers.findMany({
+    where: and(eq(schema.providers.clinicId, clinic.id), eq(schema.providers.active, true)),
+  });
+  if (opts.providerId) providers = providers.filter((p) => p.id === opts.providerId);
   if (opts.providerId && !providers.length) throw badRequest("Unknown provider");
 
-  const activeSet = new Set<string>(ACTIVE_STATUSES);
-  const booked: BusyBlock[] = rangeAppts
-    .filter((a) => a.id !== excludeAppointmentId && activeSet.has(a.status))
+  const booked = (
+    await q.query.appointments.findMany({
+      where: and(
+        eq(schema.appointments.clinicId, clinic.id),
+        inArray(schema.appointments.status, [...ACTIVE_STATUSES]),
+        lt(schema.appointments.startAt, dayEnd.toJSDate()),
+        gte(schema.appointments.endAt, dayStart.toJSDate()),
+      ),
+    })
+  ).filter((a) => a.id !== opts.excludeAppointmentId)
     .map((a) => ({ id: a.id, providerId: a.providerId, startAt: a.startAt, endAt: a.endAt }));
 
+  // Busy times from the clinic's practice software (Open Dental). A null provider blocks everyone.
+  const pmsBusy = await q.query.pmsBusyBlocks.findMany({
+    where: and(
+      eq(schema.pmsBusyBlocks.clinicId, clinic.id),
+      lt(schema.pmsBusyBlocks.startAt, dayEnd.toJSDate()),
+      gte(schema.pmsBusyBlocks.endAt, dayStart.toJSDate()),
+    ),
+  });
   // Our own bookings that were pushed to the PMS come back as busy blocks; don't count them twice.
-  const pushed = new Set(
-    rangeAppts
-      .filter((a) => a.pmsAptNum !== null && a.id !== excludeAppointmentId)
-      .map((a) => a.pmsAptNum),
-  );
-  const excludedAptNum = excludedRow?.pmsAptNum ?? null;
+  const pushed = new Set((await q.query.appointments.findMany({
+    where: and(eq(schema.appointments.clinicId, clinic.id), lt(schema.appointments.startAt, dayEnd.toJSDate()), gte(schema.appointments.endAt, dayStart.toJSDate())),
+    columns: { pmsAptNum: true, id: true },
+  })).filter((a) => a.pmsAptNum !== null && a.id !== opts.excludeAppointmentId).map((a) => a.pmsAptNum));
+  const excludedAptNum = opts.excludeAppointmentId
+    ? (await q.query.appointments.findFirst({ where: eq(schema.appointments.id, opts.excludeAppointmentId), columns: { pmsAptNum: true } }))?.pmsAptNum ?? null
+    : null;
   for (const b of pmsBusy) {
     if (pushed.has(b.pmsAptNum) || b.pmsAptNum === excludedAptNum) continue;
     booked.push({ id: `pms:${b.pmsAptNum}`, providerId: b.providerId, startAt: b.startAt, endAt: b.endAt });
   }
-
-  return { providers, booked };
-}
-
-function computeDaySlots(
-  clinic: Clinic,
-  date: string,
-  duration: number,
-  providers: Array<{ id: string; name: string }>,
-  booked: BusyBlock[],
-  earliest: DateTime,
-): InternalSlot[] {
-  const tz = clinic.timezone;
-  const windows = openWindows(clinic.businessHours, date, tz);
-  if (!windows.length) return [];
-
   const clashes = (providerId: string | null, start: Date, end: Date) =>
     booked.some((a) => (a.providerId === null || providerId === null || a.providerId === providerId) && overlaps(start, end, a.startAt, a.endAt));
 
-  const slots: InternalSlot[] = [];
+  const earliest = DateTime.now().plus({ minutes: 30 }); // don't offer slots starting in < 30 min
+  const slots: Slot[] = [];
+
+  // Slot Management: if the clinic has created any slots in clinic_slots, ONLY offer & book open slots with remaining capacity.
+  const hasManagedSlots = await q.query.clinicSlots.findFirst({
+    where: eq(schema.clinicSlots.clinicId, clinic.id),
+    columns: { id: true },
+  });
+
+  if (hasManagedSlots) {
+    const daySlots = await q.query.clinicSlots.findMany({
+      where: and(eq(schema.clinicSlots.clinicId, clinic.id), eq(schema.clinicSlots.date, opts.date)),
+    });
+    daySlots.sort((a, b) => a.time.localeCompare(b.time));
+    for (const cs of daySlots) {
+      if (!cs.isOpen || cs.capacity <= 0) continue;
+      const s = DateTime.fromISO(`${opts.date}T${cs.time}`, { zone: tz });
+      if (!s.isValid || s < earliest) continue;
+      const start = s.toJSDate();
+      const end = s.plus({ minutes: duration }).toJSDate();
+      const takenCount = booked.filter((a) => overlaps(start, end, a.startAt, a.endAt)).length;
+      if (takenCount >= cs.capacity) continue;
+
+      const freeProvider = providers.length
+        ? providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt))) ??
+          providers[takenCount % providers.length]
+        : null;
+      slots.push({
+        startAt: start.toISOString(),
+        endAt: end.toISOString(),
+        label: speakable(start, tz),
+        providerId: freeProvider?.id ?? null,
+        providerName: freeProvider?.name ?? null,
+      });
+    }
+    return slots;
+  }
+
   for (const [wStart, wEnd] of windows) {
     for (let s = wStart; s.plus({ minutes: duration }) <= wEnd; s = s.plus({ minutes: clinic.slotMinutes })) {
       if (s < earliest) continue;
@@ -169,81 +148,19 @@ function computeDaySlots(
       if (providers.length === 0) {
         // No providers configured: one appointment at a time.
         if (!clashes(null, start, end)) {
-          slots.push({
-            startAt: start.toISOString(),
-            endAt: end.toISOString(),
-            label: speakable(start, tz),
-            providerId: null,
-            providerName: null,
-            freeProviders: [],
-          });
+          slots.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: null, providerName: null });
         }
         continue;
       }
-
-      const freeProviders = providers.filter(
+      const free = providers.find(
         (p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt)),
       );
-      if (freeProviders.length > 0) {
-        const free = freeProviders[0];
-        slots.push({
-          startAt: start.toISOString(),
-          endAt: end.toISOString(),
-          label: speakable(start, tz),
-          providerId: free.id,
-          providerName: free.name,
-          freeProviders,
-        });
+      if (free) {
+        slots.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: free.id, providerName: free.name });
       }
     }
   }
   return slots;
-}
-
-const stripFreeProviders = ({ freeProviders: _fp, ...slot }: InternalSlot): Slot => slot;
-
-/** Free slots for one local date. With providers: a slot is free if any (or the chosen) provider is free. */
-export async function getAvailability(opts: {
-  clinicId: string;
-  clinic?: Clinic;
-  durationMin?: number;
-  date: string; // YYYY-MM-DD in clinic time
-  serviceId?: string | null;
-  providerId?: string | null;
-  excludeAppointmentId?: string;
-}, q: Q = db): Promise<Slot[]> {
-  const clinic = opts.clinic ?? (await getClinic(opts.clinicId, q));
-  const tz = clinic.timezone;
-  const windows = openWindows(clinic.businessHours, opts.date, tz);
-  if (!windows.length) return [];
-
-  const dayStart = DateTime.fromISO(opts.date, { zone: tz }).startOf("day");
-  const dayEnd = dayStart.plus({ days: 1 });
-  let duration: number;
-  let ctx: Awaited<ReturnType<typeof loadScheduleContext>>;
-  if (q === db) {
-    [duration, ctx] = await Promise.all([
-      opts.durationMin !== undefined ? Promise.resolve(opts.durationMin) : serviceDuration(clinic, opts.serviceId, q),
-      loadScheduleContext({
-        clinic,
-        rangeStart: dayStart.toJSDate(),
-        rangeEnd: dayEnd.toJSDate(),
-        providerId: opts.providerId,
-        excludeAppointmentId: opts.excludeAppointmentId,
-      }, q),
-    ]);
-  } else {
-    duration = opts.durationMin !== undefined ? opts.durationMin : await serviceDuration(clinic, opts.serviceId, q);
-    ctx = await loadScheduleContext({
-      clinic,
-      rangeStart: dayStart.toJSDate(),
-      rangeEnd: dayEnd.toJSDate(),
-      providerId: opts.providerId,
-      excludeAppointmentId: opts.excludeAppointmentId,
-    }, q);
-  }
-  const earliest = DateTime.now().plus({ minutes: 30 }); // don't offer slots starting in < 30 min
-  return computeDaySlots(clinic, opts.date, duration, ctx.providers, ctx.booked, earliest).map(stripFreeProviders);
 }
 
 /** First few free slots from a date onward — what the AI offers callers. */
@@ -260,140 +177,23 @@ export async function findNextSlots(opts: {
   const clinic = await getClinic(opts.clinicId);
   const tz = clinic.timezone;
   const limit = opts.limit ?? 3;
-  const days = opts.days ?? 14;
-  const startDay = (opts.fromDate ? DateTime.fromISO(opts.fromDate, { zone: tz }) : DateTime.now().setZone(tz)).startOf("day");
-  const rangeEnd = startDay.plus({ days });
-
-  const [duration, ctx] = await Promise.all([
-    serviceDuration(clinic, opts.serviceId),
-    loadScheduleContext({
-      clinic,
-      rangeStart: startDay.toJSDate(),
-      rangeEnd: rangeEnd.toJSDate(),
-      providerId: opts.providerId,
-      excludeAppointmentId: opts.excludeAppointmentId,
-    }),
-  ]);
-
-  const earliest = DateTime.now().plus({ minutes: 30 });
+  let day = opts.fromDate ? DateTime.fromISO(opts.fromDate, { zone: tz }) : DateTime.now().setZone(tz);
   const out: Slot[] = [];
-  for (let i = 0, day = startDay; i < days && out.length < limit; i++, day = day.plus({ days: 1 })) {
-    const slots = computeDaySlots(clinic, day.toISODate()!, duration, ctx.providers, ctx.booked, earliest);
-    let addedForDay = 0;
+  for (let i = 0; i < (opts.days ?? 14) && out.length < limit; i++, day = day.plus({ days: 1 })) {
+    const slots = await getAvailability({ ...opts, date: day.toISODate()! });
     for (const s of slots) {
       const hour = DateTime.fromISO(s.startAt).setZone(tz).hour;
       const pod = opts.partOfDay ?? "any";
       if (pod === "morning" && hour >= 12) continue;
       if (pod === "afternoon" && (hour < 12 || hour >= 17)) continue;
       if (pod === "evening" && hour < 17) continue;
-      out.push(stripFreeProviders(s));
-      addedForDay++;
+      out.push(s);
       // Spread suggestions: at most 2 per day
-      if (addedForDay >= 2 || out.length >= limit) break;
+      if (out.filter((o) => o.startAt.slice(0, 10) === s.startAt.slice(0, 10)).length >= 2) break;
+      if (out.length >= limit) break;
     }
   }
   return out;
-}
-
-function partOfDayFor(hour: number): "morning" | "afternoon" | "evening" {
-  if (hour < 12) return "morning";
-  if (hour < 17) return "afternoon";
-  return "evening";
-}
-
-function pickRepresentativeDaySlots(
-  slots: InternalSlot[],
-  tz: string,
-  maxPerDay: number,
-): InternalSlot[] {
-  if (!slots.length) return [];
-  const withHour = slots.map((s) => ({ slot: s, dt: DateTime.fromISO(s.startAt).setZone(tz) }));
-  const morning = withHour.filter((x) => x.dt.hour < 12);
-  const afternoon = withHour.filter((x) => x.dt.hour >= 12 && x.dt.hour < 17);
-  const evening = withHour.filter((x) => x.dt.hour >= 17);
-
-  const picked: InternalSlot[] = [];
-  const seen = new Set<string>();
-  const add = (item?: { slot: InternalSlot }) => {
-    if (!item || seen.has(item.slot.startAt)) return;
-    seen.add(item.slot.startAt);
-    picked.push(item.slot);
-  };
-
-  // Prefer natural front-desk times: ~9:30-10:30 AM, ~2:00-2:30 PM, ~3:30-4:30 PM (or earliest available)
-  const bestMorning = morning.find((x) => x.dt.hour >= 9 && x.dt.hour <= 11) ?? morning[0];
-  const bestAfternoon = afternoon.find((x) => x.dt.hour >= 14 && x.dt.hour <= 15) ?? afternoon[0];
-  const lateAfternoon = [...afternoon].reverse().find((x) => x.dt.hour >= 15) ?? evening[0];
-
-  add(bestMorning);
-  add(bestAfternoon);
-  if (picked.length < maxPerDay) add(lateAfternoon);
-  for (const x of withHour) {
-    if (picked.length >= maxPerDay) break;
-    add(x);
-  }
-  return picked.slice(0, maxPerDay);
-}
-
-/**
- * Pre-fetch a representative set of upcoming open slots at call start so the voice receptionist
- * can offer real appointment times immediately without waiting for a separate tool round trip.
- */
-export async function findSessionSlots(opts: {
-  clinic: Clinic;
-  services: Array<{ durationMin: number }>;
-  providers: Array<{ id: string; name: string }>;
-  days?: number;
-  maxSlots?: number;
-}): Promise<SessionSlot[]> {
-  const { clinic } = opts;
-  const tz = clinic.timezone;
-  const days = opts.days ?? 7;
-  const maxSlots = opts.maxSlots ?? 12;
-  const startDay = DateTime.now().setZone(tz).startOf("day");
-  const rangeEnd = startDay.plus({ days });
-
-  const ctx = await loadScheduleContext({
-    clinic,
-    rangeStart: startDay.toJSDate(),
-    rangeEnd: rangeEnd.toJSDate(),
-    providersOverride: opts.providers,
-  });
-
-  // Prefer slots wide enough for up to 60-min services (new patient exams/cleanings) so bookings never hit 409;
-  // fall back to clinic.slotMinutes if the week has only shorter openings.
-  const longestCommon = opts.services.length
-    ? Math.min(60, Math.max(clinic.slotMinutes, ...opts.services.map((s) => s.durationMin)))
-    : clinic.slotMinutes;
-  const durations = longestCommon > clinic.slotMinutes ? [longestCommon, clinic.slotMinutes] : [clinic.slotMinutes];
-
-  const earliest = DateTime.now().plus({ minutes: 30 });
-  for (const dur of durations) {
-    const out: SessionSlot[] = [];
-    let openDaysUsed = 0;
-    let providerTurn = 0;
-    for (let i = 0, day = startDay; i < days && out.length < maxSlots && openDaysUsed < 5; i++, day = day.plus({ days: 1 })) {
-      const daySlots = computeDaySlots(clinic, day.toISODate()!, dur, ctx.providers, ctx.booked, earliest);
-      if (!daySlots.length) continue;
-      openDaysUsed++;
-      const chosen = pickRepresentativeDaySlots(daySlots, tz, Math.min(3, maxSlots - out.length));
-      for (const s of chosen) {
-        const dt = DateTime.fromISO(s.startAt).setZone(tz);
-        const pickedProvider = s.freeProviders.length
-          ? s.freeProviders[providerTurn++ % s.freeProviders.length]
-          : null;
-        out.push({
-          startAt: s.startAt,
-          when: s.label,
-          partOfDay: partOfDayFor(dt.hour),
-          providerId: pickedProvider?.id ?? s.providerId,
-          providerName: pickedProvider?.name ?? s.providerName,
-        });
-      }
-    }
-    if (out.length > 0) return out;
-  }
-  return [];
 }
 
 export async function upsertPatient(
@@ -434,10 +234,7 @@ export async function upsertPatient(
 
 export interface BookInput {
   clinicId: string;
-  clinic?: Clinic;
-  durationMin?: number;
   patientPhone: string;
-  patientName?: string;
   firstName?: string;
   lastName?: string;
   email?: string;
@@ -455,11 +252,8 @@ export interface BookInput {
 
 /** Book a slot. Serialized per clinic with an advisory lock so two callers can't take the same slot. */
 export async function bookAppointment(input: BookInput): Promise<Appointment> {
-  const clinic = input.clinic ?? (await getClinic(input.clinicId));
-  const durationMin = input.durationMin ?? (await serviceDuration(clinic, input.serviceId));
-  // If an ISO timestamp lacks an explicit timezone offset (e.g. from fallback slots), interpret it in clinic local time
-  const hasZone = /([zZ]|[+-]\d{2}:?\d{2})$/.test(input.startAt);
-  const start = hasZone ? DateTime.fromISO(input.startAt) : DateTime.fromISO(input.startAt, { zone: clinic.timezone });
+  const clinic = await getClinic(input.clinicId);
+  const start = DateTime.fromISO(input.startAt);
   if (!start.isValid) throw badRequest("Invalid startAt");
   const localDate = start.setZone(clinic.timezone).toISODate()!;
 
@@ -467,8 +261,6 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${clinic.id}))`);
     const free = await getAvailability({
       clinicId: clinic.id,
-      clinic,
-      durationMin,
       date: localDate,
       serviceId: input.serviceId,
       providerId: input.providerId,
@@ -503,7 +295,6 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
         patientId: patient.id,
         providerId: slot.providerId,
         serviceId: input.serviceId ?? null,
-        patientName: input.patientName?.trim() || [input.firstName, input.lastName].filter(Boolean).join(" ").trim() || null,
         startAt: new Date(slot.startAt),
         endAt: new Date(slot.endAt),
         source: input.source,
@@ -515,23 +306,16 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
   });
 
   const when = speakable(appt.created.startAt, clinic.timezone);
-  const sideEffects: Promise<unknown>[] = [
-    bookedText(clinic, appt.patient, appt.created).then((text) =>
-      sendSms(clinic, appt.patient, text, "BOOKED", { skipConsentCheck: true }),
-    ),
-  ];
   if (input.source !== "STAFF") {
-    sideEffects.push(
-      notifyClinic(
-        clinic.id,
-        "NEW_BOOKING",
-        input.rescheduledFromId ? "Appointment rescheduled" : "New appointment booked",
-        `${input.rescheduledFromId ? "Rescheduled" : "Booked"} by AI for ${when}. Open the app for details.`,
-        `/appointments/${appt.created.id}`,
-      ),
+    await notifyClinic(
+      clinic.id,
+      "NEW_BOOKING",
+      input.rescheduledFromId ? "Appointment rescheduled" : "New appointment booked",
+      `${input.rescheduledFromId ? "Rescheduled" : "Booked"} by AI for ${when}. Open the app for details.`,
+      `/appointments/${appt.created.id}`,
     );
   }
-  await Promise.all(sideEffects);
+  await sendSms(clinic, appt.patient, await bookedText(clinic, appt.patient, appt.created), "BOOKED");
   queuePmsPush(clinic, appt.created.id, input.rescheduledFromId);
   return appt.created;
 }
@@ -543,89 +327,11 @@ export async function cancelOpenTasks(appointmentId: string, tx: Pick<typeof db,
     .where(and(eq(schema.outboundTasks.appointmentId, appointmentId), inArray(schema.outboundTasks.status, ["PENDING"])));
 }
 
-export interface OverrideBookInput {
-  clinicId: string;
-  clinic?: Clinic;
-  durationMin?: number;
-  patientPhone: string;
-  patientName?: string;
-  firstName?: string;
-  lastName?: string;
-  email?: string;
-  startAt: string;
-  serviceId?: string | null;
-  providerId?: string | null;
-  reason?: string;
-  source: "STAFF";
-  smsConsent?: boolean;
-  callConsent?: boolean;
-  dateOfBirth?: string;
-  insurance?: string;
-  rescheduledFromId?: string;
-}
-
-/** Staff-only override booking when booking outside defined slots or capacity. */
-export async function bookAppointmentOverride(input: OverrideBookInput): Promise<Appointment> {
-  const clinic = input.clinic ?? (await getClinic(input.clinicId));
-  const durationMin = input.durationMin ?? (await serviceDuration(clinic, input.serviceId));
-  const hasZone = /([zZ]|[+-]\d{2}:?\d{2})$/.test(input.startAt);
-  const start = hasZone ? DateTime.fromISO(input.startAt) : DateTime.fromISO(input.startAt, { zone: clinic.timezone });
-  if (!start.isValid) throw badRequest("Invalid startAt");
-
-  const startDate = start.toJSDate();
-  const endDate = start.plus({ minutes: durationMin }).toJSDate();
-
-  const appt = await db.transaction(async (tx) => {
-    const patient = await upsertPatient(clinic.id, input.patientPhone, {
-      firstName: input.firstName,
-      lastName: input.lastName,
-      email: input.email,
-      smsConsent: input.smsConsent,
-      callConsent: input.callConsent,
-      dateOfBirth: input.dateOfBirth,
-      insurance: input.insurance,
-      consentSource: input.source,
-    }, tx);
-
-    if (input.rescheduledFromId) {
-      await tx
-        .update(schema.appointments)
-        .set({ status: "RESCHEDULED", statusChangedAt: new Date() })
-        .where(and(eq(schema.appointments.id, input.rescheduledFromId), eq(schema.appointments.clinicId, clinic.id)));
-      await cancelOpenTasks(input.rescheduledFromId, tx);
-    }
-
-    const [created] = await tx
-      .insert(schema.appointments)
-      .values({
-        clinicId: clinic.id,
-        patientId: patient.id,
-        providerId: input.providerId ?? null,
-        serviceId: input.serviceId ?? null,
-        slotId: null,
-        patientName: input.patientName?.trim() || [input.firstName, input.lastName].filter(Boolean).join(" ").trim() || null,
-        startAt: startDate,
-        endAt: endDate,
-        source: input.source,
-        reason: input.reason?.slice(0, 200),
-        rescheduledFromId: input.rescheduledFromId,
-      })
-      .returning();
-    return { created, patient };
-  });
-
-  await bookedText(clinic, appt.patient, appt.created).then((text) =>
-    sendSms(clinic, appt.patient, text, "BOOKED", { skipConsentCheck: true }),
-  );
-  queuePmsPush(clinic, appt.created.id, input.rescheduledFromId);
-  return appt.created;
-}
-
 /** Staff (or the auto no-show job) marks what happened. Triggers follow-ups. */
 export async function setAppointmentStatus(
   clinicId: string,
   appointmentId: string,
-  status: "BOOKED" | "CONFIRMED" | "SHOWED" | "NO_SHOW" | "CANCELLED" | "NEEDS_RESCHEDULE",
+  status: "BOOKED" | "CONFIRMED" | "SHOWED" | "NO_SHOW" | "CANCELLED",
 ): Promise<Appointment> {
   const clinic = await getClinic(clinicId);
   const existing = await db.query.appointments.findFirst({
@@ -651,7 +357,7 @@ export async function setAppointmentStatus(
     });
   }
   if (status === "SHOWED") {
-    await db.update(schema.patients).set({ isNew: false }).where(eq(schema.patients.id, appt.patientId));
+    await db.update(schema.patients).set({ isNew: false, lastVisitAt: appt.startAt }).where(eq(schema.patients.id, appt.patientId));
     if (clinic.feedbackEnabled && f.feedback) {
       const at = nextCallingTime(now.plus({ minutes: clinic.feedbackDelayMinutes }), clinic.callingHoursStart, clinic.callingHoursEnd);
       await db.insert(schema.outboundTasks).values({

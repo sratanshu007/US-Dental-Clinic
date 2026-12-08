@@ -2,7 +2,11 @@
 // Anything that fails here is retried by the sync job (appointments with pmsSyncedAt = null).
 import type { Clinic } from "../db/schema";
 
-export function queuePmsPush(_clinic: Pick<Clinic, "id" | "pmsType">, _appointmentId: string, _replacedId?: string) {
-  // PMS sync disabled — using internal clinic calendar
-  return;
+export function queuePmsPush(clinic: Pick<Clinic, "id" | "pmsType">, appointmentId: string, replacedId?: string) {
+  if (clinic.pmsType === "NONE" || process.env.PMS_SYNC_INLINE === "false") return;
+  setImmediate(() => {
+    import("./pms")
+      .then((m) => m.pushAppointment(clinic.id, appointmentId, replacedId))
+      .catch((e) => console.error("[pms] push failed", (e as Error).message));
+  });
 }
