@@ -3,23 +3,7 @@
 // API client for the clinic dashboard.
 // Tokens live in sessionStorage (cleared when the tab closes) — never localStorage.
 
-function getApiUrl(): string {
-  const envUrl = process.env.NEXT_PUBLIC_API_URL;
-  if (!envUrl) {
-    if (typeof window !== "undefined") {
-      // In the browser, default to current origin (proxied by Next.js rewrites or same-origin)
-      return "";
-    }
-    return "http://localhost:4000";
-  }
-  const trimmed = envUrl.trim().replace(/\/$/, "");
-  if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
-    return `https://${trimmed}`;
-  }
-  return trimmed;
-}
-
-export const API_URL = getApiUrl();
+export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 
 export type Role = "SUPER_ADMIN" | "CLINIC_OWNER" | "CLINIC_STAFF";
 export interface SessionUser {
@@ -117,17 +101,20 @@ export async function api<T = any>(path: string, init: { method?: string; body?:
     if (typeof window !== "undefined") window.location.href = "/login?expired=1";
   }
   const text = await r.text();
-  let data: any = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    // Response is not JSON (e.g. HTML 404, 502 Bad Gateway from cloud provider or wrong URL)
-  }
-  if (!r.ok) {
-    const errorMsg = data?.error ?? (r.status === 404 ? `Endpoint not found (${r.status})` : `Request failed (${r.status})`);
-    throw new ApiError(r.status, errorMsg);
-  }
+  const data = text ? JSON.parse(text) : null;
+  if (!r.ok) throw new ApiError(r.status, data?.error ?? `Request failed (${r.status})`);
   return data as T;
+}
+
+/** Download a binary file (e.g. a call recording) with the user's login, as a blob. */
+export async function apiBlob(path: string, retry = true): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  if (session.access) headers.Authorization = `Bearer ${session.access}`;
+  if (session.user?.role === "SUPER_ADMIN" && session.clinicId) headers["X-Clinic-Id"] = session.clinicId;
+  const r = await fetch(`${API_URL}${path}`, { headers });
+  if (r.status === 401 && retry && (await tryRefresh())) return apiBlob(path, false);
+  if (!r.ok) throw new ApiError(r.status, `Request failed (${r.status})`);
+  return r.blob();
 }
 
 export async function logout() {

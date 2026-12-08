@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { fmtDateTime, patientName } from "@/lib/api";
+import { fmtDateTime, patientName, session } from "@/lib/api";
 import { useState } from "react";
 import { Badge, ErrorBox, Loading, useApi } from "@/components/ui";
 import FilterBar from "@/components/FilterBar";
@@ -26,11 +26,22 @@ export default function Dashboard() {
       <div className="page-head">
         <div>
           <h1>Good day 👋</h1>
-          <div className="muted">Here is what your AI receptionist did today at {clinic.name}.</div>
+          <div className="muted">
+            Here is what your AI receptionist did today at {clinic.name}.
+            {clinic.aiPhoneNumber ? (
+              <> · AI line: <b>{clinic.aiPhoneNumber}</b> (<Link href="/settings?tab=clinic">Change in Settings</Link>)</>
+            ) : null}
+          </div>
         </div>
         <Link className="btn primary" href="/appointments?new=1">+ New appointment</Link>
       </div>
 
+      {!clinic.setupCompletedAt && session.user?.role !== "CLINIC_STAFF" && (
+        <Link href="/setup" className="card" style={{ display: "block", marginBottom: 14, borderColor: "#2563eb", color: "inherit", textDecoration: "none" }}>
+          <b>Finish setting up your AI receptionist →</b>
+          <div className="small muted">Hours, dentists, phone forwarding, a test call and texting registration. About 20 minutes.</div>
+        </Link>
+      )}
       <div className="grid k4" style={{ marginBottom: 14 }}>
         <div className="card stat"><div className="label">Booked by AI today</div><div className="value">{today.newBookingsByAi}</div><div className="hint">{today.callsHandled} calls handled</div></div>
         <div className="card stat"><div className="label">Patients came</div><div className="value" style={{ color: "var(--green)" }}>{today.showed}</div><div className="hint">of {today.scheduled} scheduled today</div></div>
@@ -62,7 +73,7 @@ export default function Dashboard() {
                 {upcoming.map((a: any) => (
                   <tr key={a.id} className="clickable" onClick={() => router.push(`/patients/${a.patient.id}`)}>
                     <td style={{ whiteSpace: "nowrap" }}>{fmtDateTime(a.startAt, clinic.timezone)}</td>
-                    <td>{a.patientName || patientName(a.patient)}{a.patient.isNew && <span className="badge" style={{ marginLeft: 6 }}>new</span>}</td>
+                    <td>{patientName(a.patient)}{a.patient.isNew && <span className="badge" style={{ marginLeft: 6 }}>new</span>}</td>
                     <td className="muted">{a.service?.name ?? a.reason ?? ""}</td>
                     <td><Badge value={a.status} /></td>
                   </tr>

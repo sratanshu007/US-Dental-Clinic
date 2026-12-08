@@ -3,16 +3,23 @@
 import { useRouter } from "next/navigation";
 import { fmtDateTime, fmtPhone, patientName } from "@/lib/api";
 import FilterBar, { useFilters } from "@/components/FilterBar";
-import { Avatar, ErrorBox, Loading, useApi } from "@/components/ui";
+import { useState } from "react";
+import { session } from "@/lib/api";
+import PatientImport from "@/components/PatientImport";
+import { Avatar, ErrorBox, Loading, Modal, useApi } from "@/components/ui";
 
 export default function Patients() {
   const router = useRouter();
   const f = useFilters();
-  const { data, error, loading } = useApi<any[]>(`/api/patients${f.query ? `?${f.query}` : ""}`);
+  const { data, error, loading, reload } = useApi<any[]>(`/api/patients${f.query ? `?${f.query}` : ""}`);
+  const [importing, setImporting] = useState(false);
+  const isOwner = session.user?.role !== "CLINIC_STAFF";
 
   return (
     <>
-      <div className="page-head"><div><h1>Patients</h1><div className="muted">Everyone who called or booked.</div></div></div>
+      <div className="page-head"><div><h1>Patients</h1><div className="muted">Everyone who called or booked.</div></div>
+        {isOwner && <button onClick={() => setImporting(true)}>Import CSV</button>}</div>
+      {importing && <Modal title="Import patients" onClose={() => setImporting(false)}><PatientImport onDone={() => reload()} /></Modal>}
       <ErrorBox error={error} />
       <div className="card" style={{ padding: 0 }}>
         <FilterBar

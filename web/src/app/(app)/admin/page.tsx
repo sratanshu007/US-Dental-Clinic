@@ -54,6 +54,7 @@ export default function Admin() {
                     <select value={c.billingStatus} onChange={(e) => api(`/admin/clinics/${c.id}`, { method: "PATCH", body: { billingStatus: e.target.value } }).then(reload)}>
                       {["TRIAL", "MANUAL", "ACTIVE", "PAST_DUE", "CANCELED"].map((b) => <option key={b} value={b}>{b.replace("_", " ").toLowerCase()}</option>)}
                     </select>
+                    {c.pmsSyncError && <div className="small" style={{ color: "#b91c1c" }} title={c.pmsSyncError}>Open Dental sync error</div>}
                   </td>
                   <td>{c.thisMonth.calls}</td>
                   <td>{c.thisMonth.minutes}</td>
@@ -121,9 +122,9 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
       <div className="grid k2">
         <div className="field"><label>Plan</label>
           <select value={f.plan} onChange={(e) => setF({ ...f, plan: e.target.value })}>
-            <option value="STARTER">Starter — $299/mo, 1,000 min</option>
-            <option value="GROWTH">Growth — $499/mo, 2,000 min</option>
-            <option value="PRO">Pro — $799/mo, 4,000 min</option>
+            <option value="STARTER">Starter — $499/mo, 1,500 min</option>
+            <option value="GROWTH">Growth — $799/mo, 3,000 min</option>
+            <option value="PRO">Pro — $1,099/mo, 6,000 min</option>
           </select>
         </div>
         <div className="field"><label>Billing</label>

@@ -24,7 +24,7 @@ function Appointments() {
   }, [tz, date]);
 
   const to = date ? (range === "day" ? date : addDays(date, 6)) : "";
-  const f = useFilters({ status: params.get("status") ?? "", q: params.get("q") ?? "" });
+  const f = useFilters();
   const list = useApi<any[]>(date ? `/api/appointments?from=${date}&to=${to}${f.query ? `&${f.query}` : ""}` : null);
 
   async function setStatus(id: string, status: string) {
@@ -74,7 +74,7 @@ function Appointments() {
           values={f.values} onChange={f.set} onClear={f.clear} active={f.active} shown={list.data?.length}
           defs={[
             { key: "q", type: "search", label: "Search patient, phone, service" },
-            { key: "status", type: "select", label: "All statuses", options: [["OPEN", "Waiting / not marked"], ["BOOKED", "Booked"], ["CONFIRMED", "Confirmed"], ["SHOWED", "Came"], ["NO_SHOW", "No-show"], ["CANCELLED", "Cancelled"], ["RESCHEDULED", "Rescheduled"], ["NEEDS_RESCHEDULE", "Needs reschedule"]] },
+            { key: "status", type: "select", label: "All statuses", options: [["OPEN", "Waiting / not marked"], ["BOOKED", "Booked"], ["CONFIRMED", "Confirmed"], ["SHOWED", "Came"], ["NO_SHOW", "No-show"], ["CANCELLED", "Cancelled"], ["RESCHEDULED", "Rescheduled"]] },
             { key: "providerId", type: "select", label: "All dentists", options: providers.map((p: any) => [p.id, p.name]) },
             { key: "source", type: "select", label: "Booked by: anyone", options: [["AI", "AI receptionist"], ["STAFF", "Staff"]] },
           ]}
@@ -90,16 +90,14 @@ function Appointments() {
               {list.data.map((a) => {
                 const started = new Date(a.startAt).getTime() <= now;
                 const open = a.status === "BOOKED" || a.status === "CONFIRMED";
-                const needsResched = a.status === "NEEDS_RESCHEDULE";
                 return (
                   <tr key={a.id}>
                     <td style={{ whiteSpace: "nowrap" }}>
                       {range === "week" && <div className="small muted">{fmtDate(a.startAt, tz)}</div>}
                       <b>{fmtTime(a.startAt, tz)}</b>
-                      {a.slot && <div className="small muted">Slot {a.slot.time}</div>}
                     </td>
                     <td>
-                      <Link href={`/patients/${a.patient.id}`}>{a.patientName || patientName(a.patient)}</Link>
+                      <Link href={`/patients/${a.patient.id}`}>{patientName(a.patient)}</Link>
                       {a.patient.isNew && <span className="badge" style={{ marginLeft: 6 }}>new</span>}
                       <div className="small muted">{fmtPhone(a.patient.phone)}</div>
                     </td>
@@ -108,9 +106,9 @@ function Appointments() {
                     <td><span className="small">{a.source === "STAFF" ? "Staff" : a.source === "SMS" ? "Text" : "AI"}</span></td>
                     <td><Badge value={a.status} /></td>
                     <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                      {(open || needsResched) && (
+                      {open && (
                         <div className="row" style={{ justifyContent: "flex-end", gap: 6 }}>
-                          {started && open ? (
+                          {started ? (
                             <>
                               <button className="small green" disabled={busyId === a.id} onClick={() => setStatus(a.id, "SHOWED")}>Came</button>
                               <button className="small red" disabled={busyId === a.id} onClick={() => setStatus(a.id, "NO_SHOW")}>No-show</button>
@@ -141,7 +139,7 @@ function Appointments() {
       {resched && (
         <BookingModal
           tz={tz!} services={services} providers={providers}
-          reschedule={{ id: resched.id, serviceId: resched.service?.id, providerId: resched.provider?.id, patientName: resched.patientName || patientName(resched.patient) }}
+          reschedule={{ id: resched.id, serviceId: resched.service?.id, providerId: resched.provider?.id, patientName: patientName(resched.patient) }}
           onClose={() => setResched(null)} onDone={() => { setResched(null); list.reload(); }}
         />
       )}

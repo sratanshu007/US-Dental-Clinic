@@ -9,6 +9,7 @@ const IDLE_MINUTES = 15; // HIPAA: automatic logoff
 
 const NAV: { href: string; label: string; badge?: boolean; crm?: boolean }[] = [
   { href: "/dashboard", label: "Dashboard" },
+  { href: "/setup", label: "Setup" },
   { href: "/appointments", label: "Appointments" },
   { href: "/slots", label: "Slots" },
   { href: "/patients", label: "Patients" },
@@ -29,8 +30,6 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   const [crmBadge, setCrmBadge] = useState(0);
   const [plan, setPlan] = useState<{ name: string; billingStatus: string; features: Record<string, boolean> } | null>(null);
 
-  const [loadedClinicId, setLoadedClinicId] = useState<string | null>(null);
-
   useEffect(() => {
     const u = session.user;
     if (!u) {
@@ -38,22 +37,25 @@ export default function Shell({ children }: { children: React.ReactNode }) {
       return;
     }
     setUser(u);
-    const activeClinic = session.clinicId ?? u.clinicId ?? null;
     if (u.role === "SUPER_ADMIN" && !session.clinicId && path !== "/admin") {
       router.replace("/admin");
       return;
     }
-    if ((u.role !== "SUPER_ADMIN" || session.clinicId) && (!clinicName || loadedClinicId !== activeClinic)) {
+  }, [path, router]);
+
+  useEffect(() => {
+    const u = session.user;
+    if (!u) return;
+    if (u.role !== "SUPER_ADMIN" || session.clinicId) {
       api("/api/dashboard")
         .then((d) => {
           setClinicName(d.clinic.name);
-          setLoadedClinicId(activeClinic);
           session.setTz(d.clinic.timezone);
           if (d.plan) setPlan(d.plan);
         })
         .catch(() => {});
     }
-  }, [path, router, clinicName, loadedClinicId]);
+  }, [router]);
 
   // unread notifications badge
   useEffect(() => {
@@ -65,7 +67,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
     load();
     const t = setInterval(load, 60_000);
     return () => clearInterval(t);
-  }, [user, path, plan?.features.crm]);
+  }, [user, plan?.features.crm]);
 
   // idle logout
   useEffect(() => {

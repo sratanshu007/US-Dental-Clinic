@@ -7,13 +7,8 @@ import { api, session } from "@/lib/api";
 function LoginForm() {
   const router = useRouter();
   const params = useSearchParams();
-  const adminEmail = process.env.NEXT_PUBLIC_ADMIN_EMAIL || "";
-  const adminPass = process.env.NEXT_PUBLIC_ADMIN_PASSWORD || "";
-  const ownerEmail = process.env.NEXT_PUBLIC_OWNER_EMAIL || "";
-  const ownerPass = process.env.NEXT_PUBLIC_OWNER_PASSWORD || "";
-
-  const [email, setEmail] = useState(adminEmail || ownerEmail || "");
-  const [password, setPassword] = useState(adminPass || ownerPass || "");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [mfaToken, setMfaToken] = useState<string | null>(null);
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(params.get("expired") ? "Your session ended. Please sign in again." : null);
@@ -43,6 +38,22 @@ function LoginForm() {
     }
   }
 
+  async function demoLogin(demoEmail: string, demoPass: string) {
+    setEmail(demoEmail);
+    setPassword(demoPass);
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await api("/auth/login", { body: { email: demoEmail, password: demoPass } });
+      if (r.mfaRequired) setMfaToken(r.mfaToken);
+      else done(r);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="login-wrap">
       <form className="card login" onSubmit={submit}>
@@ -59,30 +70,6 @@ function LoginForm() {
               <label>Password</label>
               <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
             </div>
-            {(adminEmail || ownerEmail) && (
-              <div style={{ display: "flex", gap: "8px", marginBottom: "14px", flexWrap: "wrap" }}>
-                {adminEmail && (
-                  <button
-                    type="button"
-                    className="secondary small"
-                    style={{ fontSize: "12px", padding: "4px 8px" }}
-                    onClick={() => { setEmail(adminEmail); setPassword(adminPass); }}
-                  >
-                    Fill Super Admin
-                  </button>
-                )}
-                {ownerEmail && (
-                  <button
-                    type="button"
-                    className="secondary small"
-                    style={{ fontSize: "12px", padding: "4px 8px" }}
-                    onClick={() => { setEmail(ownerEmail); setPassword(ownerPass); }}
-                  >
-                    Fill Clinic Owner
-                  </button>
-                )}
-              </div>
-            )}
           </>
         ) : (
           <div className="field">
@@ -93,6 +80,29 @@ function LoginForm() {
         <button className="primary" style={{ width: "100%", justifyContent: "center" }} disabled={busy}>
           {busy ? "Please wait…" : mfaToken ? "Verify" : "Sign in"}
         </button>
+        {!mfaToken ? (
+          <div style={{ display: "grid", gap: 8, marginTop: 10, paddingTop: 12, borderTop: "1px solid #e2e8f0" }}>
+            <div className="small muted" style={{ fontWeight: 600 }}>Quick Demo Login (Testing)</div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy}
+                onClick={() => demoLogin("owner@demo-dental.com", "ChangeMe-Owner-2026")}
+              >
+                Demo Clinic
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy}
+                onClick={() => demoLogin("admin@deificdigital.com", "ChangeMe-Admin-2026")}
+              >
+                Demo Admin
+              </button>
+            </div>
+          </div>
+        ) : null}
         <p className="small muted" style={{ marginBottom: 0 }}>
           This system contains protected health information. Access is logged.
         </p>

@@ -29,7 +29,7 @@ function Report() {
           {rows.map((a) => (
             <tr key={a.id}>
               <td style={{ width: 90 }}>{fmtTime(a.startAt)}</td>
-              <td><Link href={`/patients/${a.patient.id}`}>{a.patientName || patientName(a.patient)}</Link><div className="small muted">{fmtPhone(a.patient.phone)}</div></td>
+              <td><Link href={`/patients/${a.patient.id}`}>{patientName(a.patient)}</Link><div className="small muted">{fmtPhone(a.patient.phone)}</div></td>
               <td className="muted">{a.service?.name ?? a.reason ?? ""}</td>
               <td><Badge value={a.status} /></td>
             </tr>

@@ -6,7 +6,7 @@ import FilterBar, { useFilters } from "@/components/FilterBar";
 import { ErrorBox, Loading, useApi } from "@/components/ui";
 
 const DAYS: [string, string][] = [["mon", "Monday"], ["tue", "Tuesday"], ["wed", "Wednesday"], ["thu", "Thursday"], ["fri", "Friday"], ["sat", "Saturday"], ["sun", "Sunday"]];
-const TABS = ["Clinic & AI", "Hours", "Services & dentists", "Follow-ups & texts", "Plan & billing", "Team", "Security", "Audit log"] as const;
+const TABS = ["Clinic & AI", "Hours", "Services & dentists", "Follow-ups & texts", "Plan & billing", "Practice software", "Team", "Security", "Audit log"] as const;
 
 export default function Settings() {
   const { data, error, reload } = useApi<any>("/api/settings");
@@ -15,6 +15,8 @@ export default function Settings() {
   useEffect(() => {
     const t = new URLSearchParams(window.location.search).get("tab");
     if (t === "plan" || new URLSearchParams(window.location.search).get("billing")) setTab("Plan & billing");
+    const map: Record<string, (typeof TABS)[number]> = { clinic: "Clinic & AI", hours: "Hours", team: "Services & dentists", followups: "Follow-ups & texts" };
+    if (t && map[t]) setTab(map[t]);
   }, []);
   const [c, setC] = useState<any>(null);
   const [msg, setMsg] = useState<string | null>(null);
@@ -42,6 +44,7 @@ export default function Settings() {
   if (!data || !c) return error ? <ErrorBox error={error} /> : <Loading />;
   const set = (k: string) => (e: any) => setC({ ...c, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.type === "number" ? Number(e.target.value) : e.target.value });
   const tabs = isOwner ? TABS : (["Security"] as const);
+  const f = c.features ?? {};
 
   return (
     <>
@@ -56,6 +59,7 @@ export default function Settings() {
         <div className="card">
           <div className="grid k2">
             <div className="field"><label>Clinic name</label><input value={c.name} onChange={set("name")} /></div>
+            <div className="field"><label>AI phone number (Plivo inbound line)</label><input value={c.aiPhoneNumber ?? ""} onChange={set("aiPhoneNumber")} placeholder="+12105550100 or +91..." /></div>
             <div className="field"><label>Time zone</label>
               <select value={c.timezone} onChange={set("timezone")}>
                 {["America/New_York", "America/Chicago", "America/Denver", "America/Phoenix", "America/Los_Angeles", "America/Anchorage", "Pacific/Honolulu"].map((z) => <option key={z}>{z}</option>)}
@@ -63,20 +67,28 @@ export default function Settings() {
             </div>
             <div className="field"><label>Address</label><input value={c.address ?? ""} onChange={set("address")} /></div>
             <div className="field"><label>Website</label><input value={c.website ?? ""} onChange={set("website")} /></div>
-            <div className="field"><label>Plivo AI phone number</label><input value={c.aiPhoneNumber ?? ""} onChange={set("aiPhoneNumber")} placeholder="+1 (210) 555-0100" /></div>
             <div className="field"><label>Staff transfer number (live transfer & emergencies)</label><input value={c.transferNumber ?? ""} onChange={set("transferNumber")} placeholder="(210) 555-0199" /></div>
             <div className="field"><label>Appointment slot length (minutes)</label><input type="number" value={c.slotMinutes} onChange={set("slotMinutes")} /></div>
-            <div className="field"><label>Slot booking window (days)</label><input type="number" min={1} max={30} value={c.slotWindowDays ?? 7} onChange={set("slotWindowDays")} /></div>
           </div>
           <div className="field"><label className="check"><input type="checkbox" checked={c.aiEnabled} onChange={set("aiEnabled")} /> AI receptionist answers calls</label></div>
           <div className="field"><label>Greeting (first thing the AI says)</label><input value={c.aiGreeting ?? ""} onChange={set("aiGreeting")} placeholder={`Thank you for calling ${c.name}. How can I help you today?`} />
             <div className="small muted">The AI always adds that the call is being recorded for monitoring purposes and that it&apos;s the clinic&apos;s AI assistant (required in several states).</div></div>
           <div className="field">
-            <label>What the AI should know (insurance, prices, parking, policies)</label>
-            <textarea rows={6} value={c.aiExtraInstructions ?? ""} onChange={set("aiExtraInstructions")} placeholder="We accept Delta Dental, Cigna, Aetna. New patient special $99. Free parking behind the building. We do not treat children under 3." />
+            <label>Insurance you accept</label>
+            <textarea rows={3} value={c.insuranceAccepted ?? ""} onChange={set("insuranceAccepted")} placeholder="In network: Delta Dental PPO, Cigna, MetLife. Out of network but we file claims: Aetna. No Medicaid." />
+            <div className="small muted">The AI only says what&apos;s written here. For other plans it tells the caller the team will check.</div>
+          </div>
+          <div className="field">
+            <label>Booking rules the AI must follow</label>
+            <textarea rows={3} value={c.clinicRules ?? ""} onChange={set("clinicRules")} placeholder="New-patient emergencies: take a message for staff, don't book. Dr. Carter doesn't do implants on Fridays. Kids under 5 only with Dr. Lopez." />
+          </div>
+          <div className="field">
+            <label>What else the AI should know (prices, parking, policies)</label>
+            <textarea rows={5} value={c.aiExtraInstructions ?? ""} onChange={set("aiExtraInstructions")} placeholder="New patient special $99. Free parking behind the building. We do not treat children under 3." />
             <div className="small muted">Don&apos;t put patient information here.</div>
           </div>
-          <button className="primary" onClick={() => saveClinic(["name", "aiPhoneNumber", "timezone", "address", "website", "transferNumber", "slotMinutes", "slotWindowDays", "aiEnabled", "aiGreeting", "aiExtraInstructions"])}>Save</button>
+          <div className="field"><label className="check"><input type="checkbox" checked={c.recordCalls ?? true} onChange={set("recordCalls")} /> Record calls (you can play them on each call&apos;s page; deleted with transcripts after the retention period)</label></div>
+          <button className="primary" onClick={() => saveClinic(["name", "aiPhoneNumber", "timezone", "address", "website", "transferNumber", "slotMinutes", "aiEnabled", "aiGreeting", "insuranceAccepted", "clinicRules", "aiExtraInstructions", "recordCalls"])}>Save</button>
         </div>
       )}
 
@@ -108,6 +120,7 @@ export default function Settings() {
 
       {tab === "Services & dentists" && isOwner && <ServicesAndProviders data={data} reload={reload} />}
       {tab === "Plan & billing" && isOwner && <Billing />}
+      {tab === "Practice software" && isOwner && <PracticeSoftware providers={data.providers} />}
 
       {tab === "Follow-ups & texts" && isOwner && (
         <div className="card">
@@ -121,6 +134,8 @@ export default function Settings() {
               <option value="FULL">Day and time in the text</option>
             </select>
           </div>
+          <div className="field"><label className="check"><input type="checkbox" checked={c.missedCallTextBack ?? false} onChange={set("missedCallTextBack")} /> Missed-call text-back: if a caller hangs up within 20 seconds without booking, send one text inviting them to call back (once a day per number)</label></div>
+          <div className="field"><label>Google review link (sent after a 4 or 5 star rating, to patients who agreed to texts){!f.reviewLinks && <Lock plan="Growth" />}</label><input disabled={!f.reviewLinks} value={c.googleReviewUrl ?? ""} onChange={set("googleReviewUrl")} placeholder="https://g.page/r/..." /></div>
           <div className="field" style={{ maxWidth: 260 }}><label>Reminder text, hours before visit</label><input type="number" value={c.reminderHoursBefore} onChange={set("reminderHoursBefore")} /></div>
           <h3 style={{ marginTop: 18 }}>No-shows</h3>
           <div className="field"><label className="check"><input type="checkbox" checked={c.noShowFollowUp} onChange={set("noShowFollowUp")} /> AI calls no-show patients to rebook</label></div>
@@ -134,6 +149,15 @@ export default function Settings() {
             <div className="field"><label>How</label><select value={c.feedbackChannel} onChange={set("feedbackChannel")}><option value="CALL">AI phone call</option><option value="SMS">Text message</option></select></div>
             <div className="field"><label>After (minutes)</label><input type="number" value={c.feedbackDelayMinutes} onChange={set("feedbackDelayMinutes")} /></div>
           </div>
+          <h3 style={{ marginTop: 18 }}>Recall (bring back patients who haven&apos;t visited){!f.recall && <Lock plan="Growth" />}</h3>
+          <div className="field"><label className="check"><input type="checkbox" disabled={!f.recall} checked={c.recallEnabled ?? false} onChange={set("recallEnabled")} /> AI calls patients who are due for a cleaning/checkup and books them (text instead if they only agreed to texts)</label></div>
+          <div className="grid k2">
+            <div className="field"><label>Due after (months since last visit)</label><input type="number" min={3} max={24} disabled={!f.recall} value={c.recallMonths ?? 6} onChange={set("recallMonths")} /></div>
+            <div className="field"><label>Max recall calls/texts per day</label><input type="number" min={1} max={200} disabled={!f.recall} value={c.recallDailyLimit ?? 25} onChange={set("recallDailyLimit")} /></div>
+          </div>
+          <div className="small muted">Uses each patient&apos;s last visit (set when you mark &quot;Came&quot;, or from the patient import). Patients with a future appointment, an open task or who said &quot;don&apos;t call&quot; are skipped. Each patient is contacted at most once every 30 days.</div>
+          <h3 style={{ marginTop: 18 }}>Spanish{!f.spanish && <Lock plan="Pro" />}</h3>
+          <div className="field"><label className="check"><input type="checkbox" disabled={!f.spanish} checked={c.spanishEnabled ?? false} onChange={set("spanishEnabled")} /> AI understands and answers in Spanish when the caller speaks Spanish (switches mid-call too)</label></div>
           <h3 style={{ marginTop: 18 }}>Calling hours & report</h3>
           <div className="grid k3">
             <div className="field"><label>AI may call patients from</label><input type="time" value={c.callingHoursStart} onChange={set("callingHoursStart")} /></div>
@@ -142,7 +166,7 @@ export default function Settings() {
           </div>
           <div className="field" style={{ maxWidth: 260 }}><label>Morning CRM follow-up reminder</label><input type="time" value={c.taskDigestTime} onChange={set("taskDigestTime")} /></div>
           <div className="field" style={{ maxWidth: 260 }}><label>Delete call transcripts after (days)</label><input type="number" value={c.retentionDays} onChange={set("retentionDays")} /></div>
-          <button className="primary" onClick={() => saveClinic(["smsEnabled", "smsOnlyBooked", "smsStyle", "reminderHoursBefore", "noShowFollowUp", "noShowDelayMinutes", "autoNoShowAfterMinutes", "feedbackEnabled", "feedbackChannel", "feedbackDelayMinutes", "callingHoursStart", "callingHoursEnd", "dailyReportTime", "taskDigestTime", "retentionDays"])}>Save</button>
+          <button className="primary" onClick={() => saveClinic(["smsEnabled", "smsOnlyBooked", "missedCallTextBack", ...(f.reviewLinks ? ["googleReviewUrl"] : []), "recallEnabled", "recallMonths", "recallDailyLimit", "spanishEnabled", "smsStyle", "reminderHoursBefore", "noShowFollowUp", "noShowDelayMinutes", "autoNoShowAfterMinutes", "feedbackEnabled", "feedbackChannel", "feedbackDelayMinutes", "callingHoursStart", "callingHoursEnd", "dailyReportTime", "taskDigestTime", "retentionDays"])}>Save</button>
         </div>
       )}
 
@@ -151,6 +175,10 @@ export default function Settings() {
       {tab === "Audit log" && isOwner && <Audit />}
     </>
   );
+}
+
+function Lock({ plan }: { plan: string }) {
+  return <a href="/settings?tab=plan" className="badge warn" style={{ marginLeft: 8, fontSize: 11, textDecoration: "none" }}>🔒 {plan} plan</a>;
 }
 
 function ServicesAndProviders({ data, reload }: { data: any; reload: () => void }) {
@@ -381,17 +409,23 @@ function Billing() {
             <label key={k} className="check" style={{ display: "flex", alignItems: "flex-start", gap: 8, padding: "8px 0", borderBottom: "1px solid #eee" }}>
               <input type="radio" name="plan" checked={plan === k} onChange={() => setPlan(k)} />
               <span><b>{p.name}</b> — {money(p.priceCents)}/month · {p.minutes.toLocaleString()} min · {p.maxProviders ?? "unlimited"} dentists
-                <div className="small muted">{[p.allHours ? "24/7" : "after-hours + overflow", p.noShowCalls && "no-show rebooking", p.feedback && "feedback calls", p.crm && "CRM", p.pmsSync && "Open Dental sync", p.maxExtraNumbers && `${p.maxExtraNumbers} extra numbers`].filter(Boolean).join(" · ")}</div>
+                <div className="small muted">{[p.allHours ? "24/7" : "after-hours + overflow", p.noShowCalls && "no-show rebooking", p.feedback && "feedback calls", p.recall && "recall calls", p.reviewLinks && "Google review requests", p.crm && "CRM", p.pmsSync && "Open Dental sync", p.spanish && "Spanish", p.maxExtraNumbers && `${p.maxExtraNumbers} extra numbers`, p.prioritySupport && "priority support"].filter(Boolean).join(" · ")}</div>
               </span>
             </label>
           );
         })}
         <div className="row" style={{ marginTop: 12 }}>
-          {!data.current.hasCard
-            ? <button className="primary" onClick={() => go("/api/integrations/billing/checkout", { plan, setup: "STANDARD" })}>Pay by card</button>
-            : <button className="primary" onClick={() => go("/api/integrations/billing/portal")}>Manage card & invoices</button>}
+          {!data.current.hasCard ? (
+            <>
+              {data.providers?.razorpay && <button className="primary" onClick={() => go("/api/integrations/billing/razorpay", { plan })}>Subscribe — {money(data.plans[plan].priceCents)}/month</button>}
+              {data.providers?.stripe && <button className={data.providers?.razorpay ? "" : "primary"} onClick={() => go("/api/integrations/billing/checkout", { plan, setup: "STANDARD" })}>Pay with Stripe</button>}
+              {!data.providers?.razorpay && !data.providers?.stripe && <span className="small muted">Online payment isn&apos;t set up yet — email hello@deificdigital.com for an invoice.</span>}
+            </>
+          ) : data.current.billingProvider === "stripe"
+            ? <button className="primary" onClick={() => go("/api/integrations/billing/portal")}>Manage card & invoices</button>
+            : <span className="small muted">Your card subscription is active. Card changes: use the link in your Razorpay email.</span>}
         </div>
-        <p className="small muted">Payments are handled by Stripe. Plan changes on an active subscription: use “Manage card & invoices” or email hello@deificdigital.com.</p>
+        <p className="small muted">Card payments are processed securely by our payment partner (we never see your card number). Monthly, cancel any time. To change plan on an active subscription, email hello@deificdigital.com.</p>
       </div>
     </div>
   );

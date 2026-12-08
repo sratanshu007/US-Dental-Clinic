@@ -75,12 +75,7 @@ export default function PatientPage({ params }: { params: Promise<{ id: string }
               {p.appointments.map((a: any) => (
                 <tr key={a.id}>
                   <td>{fmtDateTime(a.startAt)}</td>
-                  <td className="muted">
-                    {a.service?.name ?? a.reason ?? ""}
-                    {a.patientName && a.patientName !== patientName(p) && (
-                      <div className="small muted">Patient: {a.patientName}</div>
-                    )}
-                  </td>
+                  <td className="muted">{a.service?.name ?? a.reason ?? ""}</td>
                   <td><Badge value={a.status} /></td>
                 </tr>
               ))}
@@ -98,26 +93,12 @@ export default function PatientPage({ params }: { params: Promise<{ id: string }
             <table><tbody>
               {p.calls.map((c: any) => (
                 <tr key={c.id}>
-                  <td style={{ verticalAlign: "top" }}>
-                    <Link href={`/calls/${c.id}`}>{fmtDateTime(c.startedAt)}</Link>
-                    {c.summary && <div className="small muted" style={{ marginTop: 2 }}>{c.summary}</div>}
-                  </td>
-                  <td style={{ verticalAlign: "top" }}><Badge value={c.direction} label={c.direction === "INBOUND" ? "incoming" : "AI outbound"} /></td>
-                  <td className="muted" style={{ verticalAlign: "top" }}>{c.outcome?.toLowerCase() ?? ""}</td>
+                  <td><Link href={`/calls/${c.id}`}>{fmtDateTime(c.startedAt)}</Link></td>
+                  <td><Badge value={c.direction} label={c.direction === "INBOUND" ? "incoming" : "AI outbound"} /></td>
+                  <td className="muted">{c.outcome?.toLowerCase() ?? ""}</td>
                 </tr>
               ))}
             </tbody></table>
-          )}
-          {p.leads?.length > 0 && (
-            <>
-              <h2 style={{ marginTop: 18 }}>CRM Context</h2>
-              {p.leads.map((l: any) => (
-                <div key={l.id} style={{ marginBottom: 8 }}>
-                  <Link href="/crm">{l.interest || l.name || "Inquiry"}</Link>{" "}
-                  <Badge value={l.status} />
-                </div>
-              ))}
-            </>
           )}
         </div>
       </div>
