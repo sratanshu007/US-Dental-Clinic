@@ -103,12 +103,15 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   }).returning();
   const f = features(clinic);
 
-  const services = await db.query.services.findMany({
-    where: and(eq(schema.services.clinicId, clinicId), eq(schema.services.active, true)),
-  });
-  const providers = await db.query.providers.findMany({
-    where: and(eq(schema.providers.clinicId, clinicId), eq(schema.providers.active, true)),
-  });
+  const [services, providers, openSlots] = await Promise.all([
+    db.query.services.findMany({
+      where: and(eq(schema.services.clinicId, clinicId), eq(schema.services.active, true)),
+    }),
+    db.query.providers.findMany({
+      where: and(eq(schema.providers.clinicId, clinicId), eq(schema.providers.active, true)),
+    }),
+    findNextSlots({ clinicId: clinic.id, limit: 6 }).catch(() => []),
+  ]);
   const now = DateTime.now().setZone(clinic.timezone);
 
   await audit(null, { action: "CALL_STARTED", entity: "call", entityId: call.id, clinicId, meta: { direction: b.direction, purpose } }, AGENT);
@@ -129,6 +132,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     },
     services: services.map((s) => ({ id: s.id, name: s.name, durationMin: s.durationMin, description: s.description })),
     providers: providers.map((p) => ({ id: p.id, name: p.name, title: p.title })),
+    openSlots: openSlots.map((s) => ({ startAt: s.startAt, when: s.label, provider: s.providerName })),
     // Inbound: caller ID can be spoofed, so the agent only learns whether the number is known.
     // Details come from find_my_appointments after the caller gives their first name.
     // Outbound: we dialed a number on file; the agent confirms it is talking to this person first.
