@@ -32,8 +32,24 @@ export default function Settings() {
     setMsg(null);
     try {
       const body: any = {};
-      for (const f of fields) body[f] = c[f] === "" ? null : c[f];
-      await api("/api/settings", { method: "PATCH", body });
+      for (const f of fields) {
+        const val = typeof c[f] === "string" ? c[f].trim() : c[f];
+        body[f] = val === "" ? null : val;
+      }
+      if (fields.includes("aiPhoneNumber")) {
+        const raw = String(body.aiPhoneNumber ?? "");
+        const digits = raw.replace(/\D/g, "");
+        if (!raw) {
+          setErr("AI phone number is required.");
+          return;
+        }
+        if (raw.startsWith("+1") && digits.length !== 11) {
+          setErr("US numbers starting with +1 must have 10 digits after +1 (e.g. +17132756792).");
+          return;
+        }
+      }
+      const updated = await api("/api/settings", { method: "PATCH", body });
+      if (updated?.clinic) setC(structuredClone(updated.clinic));
       setMsg("Saved");
       reload();
     } catch (e: any) {
@@ -59,7 +75,11 @@ export default function Settings() {
         <div className="card">
           <div className="grid k2">
             <div className="field"><label>Clinic name</label><input value={c.name} onChange={set("name")} /></div>
-            <div className="field"><label>AI phone number (Plivo inbound line)</label><input value={c.aiPhoneNumber ?? ""} onChange={set("aiPhoneNumber")} placeholder="+12105550100 or +91..." /></div>
+            <div className="field">
+              <label>AI phone number (Plivo inbound line)</label>
+              <input value={c.aiPhoneNumber ?? ""} onChange={set("aiPhoneNumber")} placeholder="+17132756792" />
+              <div className="small muted">Saved as E.164: <b>{c.aiPhoneNumber || "—"}</b> (US format: +1 followed by 10 digits)</div>
+            </div>
             <div className="field"><label>Time zone</label>
               <select value={c.timezone} onChange={set("timezone")}>
                 {["America/New_York", "America/Chicago", "America/Denver", "America/Phoenix", "America/Los_Angeles", "America/Anchorage", "Pacific/Honolulu"].map((z) => <option key={z}>{z}</option>)}

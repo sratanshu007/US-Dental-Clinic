@@ -537,7 +537,7 @@ clinicRouter.patch("/settings", ownerOnly, ah(async (req, res) => {
   }).parse(req.body);
   if (b.aiPhoneNumber !== undefined) {
     const p = normalizeUsPhone(b.aiPhoneNumber);
-    if (!p) throw badRequest("Invalid AI phone number. Use 10 digits or E.164 (e.g. +12105550100 or +91...).");
+    if (!p) throw badRequest("Invalid AI phone number. Enter a 10-digit US number or E.164 format (e.g. +17132756792).");
     const existing = await db.query.clinics.findFirst({ where: eq(schema.clinics.aiPhoneNumber, p), columns: { id: true } });
     if (existing && existing.id !== clinicId) throw new HttpError(409, "That AI phone number is already used by another clinic.");
     b.aiPhoneNumber = p;
