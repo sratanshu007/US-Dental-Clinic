@@ -328,7 +328,8 @@ export class CallSession {
       await this.ttsChain; // after anything already queued
       if (signal.aborted) return;
       this.playAudio(audio);
-      this.messages.push({ role: "assistant", content: text });
+      // Do NOT push filler into this.messages — it would land between assistant(tool_calls) and tool(result),
+      // which causes OpenAI 400 Bad Request on the next turn.
     } catch { /* not worth failing the turn */ }
   }
 
@@ -402,9 +403,12 @@ export class CallSession {
       // (an assistant tool_call with no tool reply) and the AI loses track of the booking.
       this.messages.push(...results);
       if (this.heldUser.length) {
-        this.messages.push({ role: "user", content: this.heldUser.join(" ") });
+        const meaningful = this.heldUser.filter((u) => !/^(hello|hi( there)?|hey|you there|are you there)[?.!,\s]*$/i.test(u.trim()));
         this.heldUser = [];
-        runAgain = true;
+        if (meaningful.length) {
+          this.messages.push({ role: "user", content: meaningful.join(" ") });
+          runAgain = true;
+        }
       }
       await fillerDone;
       if (signal.aborted) return;
