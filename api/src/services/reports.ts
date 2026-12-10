@@ -77,22 +77,24 @@ export async function rangeSummary(clinicId: string, fromISO: string, toISO: str
   const A = schema.appointments;
   const dayOf = (col: any) => sql<string>`to_char((${col} AT TIME ZONE ${tz})::date, 'YYYY-MM-DD')`;
 
+  const dayGroup = sql.raw("1");
+
   const [apptsByDayStatus, aiBookingsByDay, callsByDay, leadsByDay, fbByDay] = await Promise.all([
     db.select({ day: dayOf(A.startAt), status: A.status, n: count() }).from(A)
       .where(and(eq(A.clinicId, clinicId), gte(A.startAt, from), lt(A.startAt, to)))
-      .groupBy(dayOf(A.startAt), A.status),
+      .groupBy(dayGroup, A.status),
     db.select({ day: dayOf(A.createdAt), n: count() }).from(A)
       .where(and(eq(A.clinicId, clinicId), gte(A.createdAt, from), lt(A.createdAt, to), sql`${A.source} <> 'STAFF'`))
-      .groupBy(dayOf(A.createdAt)),
+      .groupBy(dayGroup),
     db.select({ day: dayOf(schema.calls.startedAt), n: count() }).from(schema.calls)
       .where(and(eq(schema.calls.clinicId, clinicId), gte(schema.calls.startedAt, from), lt(schema.calls.startedAt, to)))
-      .groupBy(dayOf(schema.calls.startedAt)),
+      .groupBy(dayGroup),
     db.select({ day: dayOf(schema.leads.createdAt), n: count() }).from(schema.leads)
       .where(and(eq(schema.leads.clinicId, clinicId), gte(schema.leads.createdAt, from), lt(schema.leads.createdAt, to)))
-      .groupBy(dayOf(schema.leads.createdAt)),
+      .groupBy(dayGroup),
     db.select({ day: dayOf(schema.feedback.createdAt), a: avg(schema.feedback.rating), n: count() }).from(schema.feedback)
       .where(and(eq(schema.feedback.clinicId, clinicId), gte(schema.feedback.createdAt, from), lt(schema.feedback.createdAt, to)))
-      .groupBy(dayOf(schema.feedback.createdAt)),
+      .groupBy(dayGroup),
   ]);
 
   const statusMap = new Map<string, Record<string, number>>();
