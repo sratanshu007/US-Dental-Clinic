@@ -52,6 +52,7 @@ function gc() {
   for (const [k, v] of PENDING) if (v.at < cutoff) PENDING.delete(k);
   for (const [k, v] of TRANSFER_TARGETS) if (v.at < cutoff) TRANSFER_TARGETS.delete(k);
   for (const [k, v] of hits) if (v.reset < Date.now()) hits.delete(k);
+  if (CONNECTED_TASKS.size > 5000) CONNECTED_TASKS.clear();
 }
 setInterval(gc, 60_000).unref();
 
@@ -122,8 +123,9 @@ app.get("/plivo/transfer-xml", rateLimit(60), (req, res) => {
   if (!verified(req)) return void res.status(401).send("Bad signature");
   const t = str(req.query.t);
   const target = TRANSFER_TARGETS.get(t);
-  TRANSFER_TARGETS.delete(t);
   if (!target) return void xml(res, plivo.hangupXml("Sorry, we could not connect you. Please call back."));
+  // Allow brief Plivo retries before gc() expires the token
+  setTimeout(() => TRANSFER_TARGETS.delete(t), 30_000).unref();
   xml(res, plivo.dialXml(target.number, target.callerId));
 });
 
@@ -192,6 +194,7 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 function onMedia(ws: WebSocket, callUuid: string, info: Pending) {
+  ws.on("error", (err) => log.warn("plivo ws error", { callUuid, err: (err as Error).message }));
   // Plivo's first message is "start" with the stream ID
   const timer = setTimeout(() => ws.close(), 10_000);
   ws.once("message", (raw) => {
@@ -213,8 +216,9 @@ if (require.main === module) {
     warmFillers(); // "let me check…" phrases ready before the first call
   });
   const stop = () => {
-    log.info("shutting down: finishing active calls");
+    log.info("shutting down: finishing active calls", { active: ACTIVE.size });
     server.close();
+    Promise.allSettled([...ACTIVE].map((c) => c.finish("server shutdown"))).finally(() => process.exit(0));
     setTimeout(() => process.exit(0), 5000).unref();
   };
   process.on("SIGTERM", stop);

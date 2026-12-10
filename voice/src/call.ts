@@ -74,6 +74,7 @@ export class CallSession {
   private toolRunning = false;
   private heldUser: string[] = [];
   private recorder = new Recorder(config.maxCallSeconds + 60);
+  private wsClosed = false;
   // Call quality counters, sent with the call record so bad calls get flagged for review
   private q = { turns: 0, maxReplyMs: 0, slowReplies: 0, toolFailures: 0, responseFailures: 0, slowTools: 0 };
   private thinkTurn = 0;
@@ -81,11 +82,21 @@ export class CallSession {
   constructor(private ws: WebSocket, private streamId: string, private callUuid: string, private info: CallInfo) {}
 
   async start(): Promise<void> {
+    // Attach STT error listener BEFORE connecting so early connection failures never crash the process
+    this.stt.on("error", (e) => {
+      if (!this.finished) log.warn("stt error", { err: e.message, callId: this.session?.callId });
+    });
     // Open speech sockets right away, in parallel with fetching the session
     this.stt.connect();
     this.attachTts();
+    this.ws.on("error", (e) => {
+      if (!this.finished) log.warn("plivo ws error", { err: (e as Error).message, callId: this.session?.callId });
+    });
     this.ws.on("message", (raw) => this.onPlivoMessage(raw.toString()));
-    this.ws.on("close", () => void this.finish("caller hung up"));
+    this.ws.on("close", () => {
+      this.wsClosed = true;
+      void this.finish("caller hung up");
+    });
 
     try {
       this.session = await (this.info.session ?? api.startCall(this.info.direction, this.info.from, this.info.to, this.callUuid, this.info.taskId));
@@ -94,6 +105,10 @@ export class CallSession {
       this.stt.close();
       this.tts.close();
       this.ws.close();
+      return;
+    }
+    if (this.wsClosed) {
+      await this.finish("caller hung up during connect");
       return;
     }
     log.info("call started", { callId: this.session.callId, purpose: this.session.purpose, direction: this.info.direction });
@@ -105,8 +120,13 @@ export class CallSession {
       this.tts = new TtsStream(this.voice);
       this.attachTts();
       if (config.deepgram.language !== "multi") {
+        const queued = this.stt.drainQueue();
         this.stt.close();
         this.stt = new DeepgramStt("multi");
+        this.stt.on("error", (e) => {
+          if (!this.finished) log.warn("stt error", { err: e.message, callId: this.session?.callId });
+        });
+        for (const q of queued) this.stt.send(q);
         this.stt.connect();
       }
     }
@@ -127,9 +147,6 @@ export class CallSession {
       if (speechFinal) this.scheduleCommit();
     });
     this.stt.on("utteranceEnd", () => this.commitUserTurn());
-    this.stt.on("error", (e) => {
-      if (!this.finished) log.warn("stt error", { err: e.message, callId: this.session.callId });
-    });
 
     this.maxTimer = setTimeout(() => {
       log.warn("call hit max duration", { callId: this.session.callId });
@@ -207,13 +224,19 @@ export class CallSession {
     const estimateMs = Math.ceil((this.bytesQueued / 8000) * 1000) + 1500; // 8 kHz mu-law = 8000 bytes/s
     return new Promise<void>((resolve) => {
       const done = () => {
-        if (this.pendingCheckpoint?.name === name) this.pendingCheckpoint = null;
         clearTimeout(timer);
-        this.speaking = false;
-        this.bytesQueued = 0;
+        if (this.pendingCheckpoint?.name === name) {
+          this.pendingCheckpoint = null;
+          this.speaking = false;
+          this.bytesQueued = 0;
+        }
         resolve();
       };
       const timer = setTimeout(done, estimateMs);
+      if (this.pendingCheckpoint) {
+        clearTimeout(this.pendingCheckpoint.timer);
+        this.pendingCheckpoint.resolve();
+      }
       this.pendingCheckpoint = { name, resolve: done, timer };
       this.sendPlivo({ event: "checkpoint", streamId: this.streamId, name });
     });
@@ -240,7 +263,7 @@ export class CallSession {
     }
   }
 
-  private commitUserTurn() {
+  private async commitUserTurn() {
     this.cancelPendingCommit();
     const text = this.userBuf.trim();
     if (!text || this.finished || this.transferring || this.endRequested) return;
@@ -250,7 +273,13 @@ export class CallSession {
       cachedAudio(STILL_HERE, this.voice).then((a) => this.playAudio(a)).catch(() => {});
       return;
     }
-    if (this.responding) this.interrupt();
+    if (this.responding) {
+      const prev = this.responding;
+      this.interrupt();
+      // Wait for aborted generate() to record any cut-off assistant text before pushing the new user turn
+      await prev.catch(() => {});
+    }
+    if (this.finished || this.transferring || this.endRequested) return;
     this.messages.push({ role: "user", content: text });
     this.turnEndedAt = Date.now();
     this.firstAudioLogged = false;
@@ -303,7 +332,19 @@ export class CallSession {
     if (!this.tts.unavailable) {
       // The socket keeps order itself; send right away so synthesis overlaps generation
       const p = this.tts.say(sentence);
-      this.ttsChain = this.ttsChain.then(() => p);
+      this.ttsChain = this.ttsChain.then(async () => {
+        const ok = await p;
+        if (!ok && !signal.aborted) {
+          try {
+            for await (const chunk of speak(sentence, signal, this.voice)) {
+              if (signal.aborted) return;
+              this.playAudio(chunk);
+            }
+          } catch (e) {
+            if (!signal.aborted) log.warn("tts fallback failed", { err: (e as Error).message });
+          }
+        }
+      });
       return;
     }
     this.ttsChain = this.ttsChain.then(async () => {
@@ -357,7 +398,9 @@ export class CallSession {
       if (tail) this.queueSpeech(tail, signal, spoken);
       if (signal.aborted) return;
 
-      this.messages.push({ role: "assistant", content: fullText || null, ...(calls.length ? { tool_calls: calls } : {}) });
+      if (fullText || calls.length) {
+        this.messages.push({ role: "assistant", content: fullText || null, ...(calls.length ? { tool_calls: calls } : {}) });
+      }
       if (!calls.length) break;
 
       // Dead air while we look something up feels robotic: say a quick bridge if the AI didn't already.
@@ -369,13 +412,17 @@ export class CallSession {
       const results = await Promise.all(calls.map(async (c) => {
         const name = c.function.name as ToolName;
         let args: Record<string, unknown> = {};
-        try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { /* bad JSON from model */ }
+        let badArgs = false;
+        try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { badArgs = true; }
         let result: Record<string, unknown>;
-        if (API_TOOLS.has(name)) {
+        if (badArgs) {
+          result = { ok: false, error: "Invalid JSON arguments. Fix the JSON arguments and retry." };
+          runAgain = true;
+        } else if (API_TOOLS.has(name)) {
           const t0 = Date.now();
           result = await api.tool(name, this.session.callId, args);
           const ms = Date.now() - t0;
-          if (result.timeout) this.q.toolFailures++;
+          if (result.timeout || result.ok === false) this.q.toolFailures++;
           if (ms > config.quality.deadAirMs) this.q.slowTools++;
           log.info("tool", { name, ok: result.ok !== false, ms, callId: this.session.callId });
           runAgain = true;
@@ -414,6 +461,9 @@ export class CallSession {
       if (signal.aborted) return;
       if (this.endRequested) break;
       if (!runAgain) break;
+      if (round === MAX_TOOL_ROUNDS - 1 && runAgain && !signal.aborted) {
+        this.queueSpeech(TROUBLE, signal, []);
+      }
     }
     await this.ttsChain;
     if (this.endRequested && !signal.aborted) {

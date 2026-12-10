@@ -83,7 +83,10 @@ export async function closePeriod(clinic: Clinic, period: string) {
     : await db.insert(schema.usagePeriods).values(values).returning();
 
   const onStripe = clinic.stripeCustomerId && ["ACTIVE", "PAST_DUE"].includes(clinic.billingStatus);
-  if (!onStripe || !config.stripe.secretKey) return row; // manual billing: shown in admin, invoice yourself
+  if (!onStripe || !config.stripe.secretKey) {
+    const [closed] = await db.update(schema.usagePeriods).set({ invoicedAt: new Date() }).where(eq(schema.usagePeriods.id, row.id)).returning();
+    return closed;
+  }
   if (u.overageCents > 0) {
     // Lands on the customer's next subscription invoice. Idempotency key stops double billing on retries.
     const item = await stripe().invoiceItems.create(
@@ -168,7 +171,9 @@ export async function handleStripeEvent(event: Stripe.Event): Promise<void> {
       const clinicId = sub.metadata?.clinicId;
       if (!clinicId) return;
       const status = event.type === "customer.subscription.deleted" ? "CANCELED" : STATUS[sub.status] ?? "PAST_DUE";
-      const plan = sub.metadata?.plan as Plan | undefined;
+      const priceId = sub.items?.data?.[0]?.price?.id;
+      const matchedPlan = priceId ? (Object.entries(config.stripe.prices).find(([, p]) => p === priceId)?.[0] as Plan | undefined) : undefined;
+      const plan = matchedPlan ?? (sub.metadata?.plan as Plan | undefined);
       await db.update(schema.clinics).set({
         billingStatus: status, stripeSubscriptionId: sub.id, ...(plan && PLANS[plan] ? { plan } : {}),
       }).where(eq(schema.clinics.id, clinicId));
@@ -183,7 +188,12 @@ export async function handleStripeEvent(event: Stripe.Event): Promise<void> {
       const inv = event.data.object as Stripe.Invoice;
       const customer = typeof inv.customer === "string" ? inv.customer : inv.customer?.id;
       if (!customer) return;
-      await db.update(schema.clinics).set({ billingStatus: "PAST_DUE" }).where(and(eq(schema.clinics.stripeCustomerId, customer), eq(schema.clinics.billingStatus, "ACTIVE")));
+      const updatedClinics = await db.update(schema.clinics).set({ billingStatus: "PAST_DUE" })
+        .where(and(eq(schema.clinics.stripeCustomerId, customer), eq(schema.clinics.billingStatus, "ACTIVE")))
+        .returning({ id: schema.clinics.id });
+      for (const c of updatedClinics) {
+        await notifyClinic(c.id, "BILLING", "Payment failed", "Please update your card to keep the AI receptionist running.", "/settings?tab=plan");
+      }
       await alert(`payfail:${customer}`, `Invoice payment failed for Stripe customer ${customer}.`, 60);
       return;
     }

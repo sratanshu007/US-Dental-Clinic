@@ -123,11 +123,25 @@ export class TtsStream extends EventEmitter<TtsEvents> {
   private open = false;
   private failed = false;
   private clearing = false;
-  private waiters: Array<() => void> = [];
+  private waiters: Array<{ resolve: (ok: boolean) => void; timer: NodeJS.Timeout }> = [];
   private outbox: string[] = [];
   private clearTimer: NodeJS.Timeout | undefined;
 
   constructor(private readonly voice: string = config.deepgram.voice) { super(); }
+
+  private resolveNext(ok: boolean) {
+    const w = this.waiters.shift();
+    if (!w) return;
+    clearTimeout(w.timer);
+    w.resolve(ok);
+  }
+
+  private resolveAll(ok: boolean) {
+    for (const w of this.waiters.splice(0)) {
+      clearTimeout(w.timer);
+      w.resolve(ok);
+    }
+  }
 
   connect(): void {
     const ws = new WebSocket(`${ttsWsEndpoint(this.voice)}?${query(this.voice)}`, {
@@ -146,7 +160,7 @@ export class TtsStream extends EventEmitter<TtsEvents> {
       let m: any;
       try { m = JSON.parse(data.toString()); } catch { return; }
       if (m.type === "Flushed") {
-        this.waiters.shift()?.();
+        this.resolveNext(true);
       } else if (m.type === "Cleared") {
         this.clearing = false;
         clearTimeout(this.clearTimer);
@@ -161,14 +175,14 @@ export class TtsStream extends EventEmitter<TtsEvents> {
         log.warn("tts stream warning", { code: m.err_code ?? m.code, msg: m.err_msg ?? m.message });
       } else if (m.type === "Error") {
         log.warn("tts stream error", { code: m.err_code ?? m.code, msg: m.err_msg ?? m.message ?? m.description });
-        this.waiters.shift()?.();
+        this.resolveNext(false);
       }
     });
     const fail = (e?: Error) => {
       if (this.failed) return;
       this.failed = true;
       this.open = false;
-      for (const w of this.waiters.splice(0)) w();
+      this.resolveAll(false);
       if (e) this.emit("error", e);
     };
     ws.on("error", (e) => fail(e as Error));
@@ -184,15 +198,24 @@ export class TtsStream extends EventEmitter<TtsEvents> {
     else this.outbox.push(m);
   }
 
-  /** Synthesize a sentence; resolves when all its audio has been received. */
-  say(text: string): Promise<void> {
-    if (this.unavailable) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      this.waiters.push(resolve);
+  /** Synthesize a sentence; resolves true when flushed, false if socket failed. */
+  say(text: string): Promise<boolean> {
+    if (this.unavailable) return Promise.resolve(false);
+    this.clearing = false;
+    clearTimeout(this.clearTimer);
+    return new Promise<boolean>((resolve) => {
+      const entry = {
+        resolve,
+        timer: setTimeout(() => {
+          const idx = this.waiters.indexOf(entry);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          resolve(false);
+        }, 15_000),
+      };
+      entry.timer.unref();
+      this.waiters.push(entry);
       this.send({ type: "Speak", text });
       this.send({ type: "Flush" });
-      // Never hang a call on a lost reply
-      setTimeout(resolve, 15_000).unref();
     });
   }
 
@@ -201,7 +224,7 @@ export class TtsStream extends EventEmitter<TtsEvents> {
     if (this.unavailable) return;
     this.clearing = true; // drop late audio from the cut-off reply until Deepgram confirms "Cleared"
     this.outbox = this.outbox.filter((m) => !m.includes('"Speak"') && !m.includes('"Flush"'));
-    for (const w of this.waiters.splice(0)) w();
+    this.resolveAll(true);
     this.send({ type: "Clear" });
     clearTimeout(this.clearTimer);
     this.clearTimer = setTimeout(() => (this.clearing = false), 1500);

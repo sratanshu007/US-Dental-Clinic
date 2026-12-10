@@ -19,6 +19,8 @@ export class DeepgramStt extends EventEmitter<SttEvents> {
 
   constructor(private readonly language: string = config.deepgram.language) { super(); }
 
+  private reconnectAttempts = 0;
+
   connect(): void {
     const q = new URLSearchParams({
       model: config.deepgram.sttModel,
@@ -37,6 +39,7 @@ export class DeepgramStt extends EventEmitter<SttEvents> {
     const ws = new WebSocket(`${config.deepgram.wsUrl}?${q}`, { headers: { Authorization: `Token ${config.deepgram.apiKey}` } });
     this.ws = ws;
     ws.on("open", () => {
+      this.reconnectAttempts = 0;
       for (const b of this.queue.splice(0)) ws.send(b);
       this.keepAlive = setInterval(() => ws.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "KeepAlive" })), 4000);
     });
@@ -56,11 +59,25 @@ export class DeepgramStt extends EventEmitter<SttEvents> {
         else this.emit("interim", text);
       }
     });
-    ws.on("error", (e) => this.emit("error", e as Error));
+    ws.on("error", (e) => {
+      if (!this.closed) this.emit("error", e as Error);
+    });
     ws.on("close", () => {
       if (this.keepAlive) clearInterval(this.keepAlive);
-      if (!this.closed) this.emit("error", new Error("Deepgram STT closed"));
+      if (!this.closed) {
+        if (this.reconnectAttempts < 3) {
+          const delay = 300 * Math.pow(2, this.reconnectAttempts++);
+          setTimeout(() => { if (!this.closed) this.connect(); }, delay).unref();
+        } else {
+          this.emit("error", new Error("Deepgram STT closed"));
+        }
+      }
     });
+  }
+
+  /** Drain queued audio frames (e.g. when swapping STT socket for Spanish clinics). */
+  drainQueue(): Buffer[] {
+    return this.queue.splice(0);
   }
 
   send(audio: Buffer): void {

@@ -23,10 +23,14 @@ export const config = {
   maxFailedLogins: Number(process.env.MAX_FAILED_LOGINS ?? 5),
   lockoutMinutes: Number(process.env.LOCKOUT_MINUTES ?? 15),
   corsOrigins: (process.env.CORS_ORIGINS ?? "http://localhost:3000").split(",").map((s) => s.trim()),
-  publicApiUrl: process.env.PUBLIC_API_URL ?? "http://localhost:4000",
+  publicApiUrl: (process.env.PUBLIC_API_URL ?? "http://localhost:4000").trim().replace(/\/$/, ""),
   // Public base URL for secure patient links in texts, e.g. https://dd-care.com (proxied to this API).
   // Use your own short domain — carriers often block public link shorteners.
-  patientLinkBase: (process.env.PATIENT_LINK_BASE ?? process.env.PUBLIC_API_URL ?? "http://localhost:4000").replace(/\/$/, ""),
+  patientLinkBase: (() => {
+    const raw = (process.env.PATIENT_LINK_BASE ?? process.env.PUBLIC_API_URL ?? "http://localhost:4000").trim().replace(/\/$/, "");
+    if (!raw || raw.startsWith("http://") || raw.startsWith("https://")) return raw;
+    return `https://${raw}`;
+  })(),
   voiceAgentUrl: process.env.VOICE_AGENT_URL ?? "http://localhost:7860",
   plivo: {
     authId: process.env.PLIVO_AUTH_ID ?? "",

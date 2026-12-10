@@ -37,10 +37,20 @@ export class Recorder {
     return Math.min(this.maxBytes, Math.round(((Date.now() - this.startedAt) / 1000) * RATE));
   }
 
+  private callerCursor = 0;
+
   addCaller(chunk: Buffer) {
-    if (this.callerLen + chunk.length > this.maxBytes) return;
-    this.caller.push(chunk);
-    this.callerLen += chunk.length;
+    const pos = Math.max(this.nowBytes(), this.callerCursor);
+    const end = Math.min(this.maxBytes, pos + chunk.length);
+    if (end <= pos) return;
+    if (pos > this.callerLen) {
+      this.caller.push(Buffer.alloc(pos - this.callerLen, 0xff));
+      this.callerLen = pos;
+    }
+    const slice = chunk.subarray(0, end - pos);
+    this.caller.push(slice);
+    this.callerLen += slice.length;
+    this.callerCursor = this.callerLen;
   }
 
   addAi(chunk: Buffer) {

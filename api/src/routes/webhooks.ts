@@ -39,7 +39,11 @@ webhookRouter.post("/plivo/sms", ah(async (req, res) => {
   const text = String(req.body.Text ?? "").trim();
   if (!from || !to) return res.status(200).send("ignored");
 
-  const clinic = await db.query.clinics.findFirst({ where: eq(schema.clinics.aiPhoneNumber, to) });
+  let clinic = await db.query.clinics.findFirst({ where: eq(schema.clinics.aiPhoneNumber, to) });
+  if (!clinic) {
+    const extra = await db.query.clinicNumbers.findFirst({ where: eq(schema.clinicNumbers.number, to) });
+    if (extra) clinic = await db.query.clinics.findFirst({ where: eq(schema.clinics.id, extra.clinicId) });
+  }
   if (!clinic) return res.status(200).send("ignored");
   const patient = await upsertPatient(clinic.id, from);
 
@@ -77,13 +81,16 @@ webhookRouter.post("/plivo/sms", ah(async (req, res) => {
     orderBy: asc(schema.appointments.startAt),
   });
 
-  if (CONFIRM_WORDS.includes(word) && upcoming) {
+  const isConfirm = CONFIRM_WORDS.includes(word) || /^(YES|YEP|SURE|OK|OKAY|CONFIRM(ED)?)\b.*\b(BE THERE|COMING|CONFIRM|GOOD|WORKS|SEE YOU)\b/.test(word);
+  const isReschedule = RESCHEDULE_WORDS.includes(word) || /\b(RESCHEDULE|NEW TIME|DIFFERENT TIME|MOVE IT|CHANGE (MY |THE )?APPOINTMENT)\b/.test(word);
+
+  if (isConfirm && upcoming) {
     await setAppointmentStatus(clinic.id, upcoming.id, "CONFIRMED");
     await sendSms(clinic, patient, clinic.smsStyle === "LINK" ? "Thanks! You're confirmed. See you soon." : `Thanks! You're confirmed for ${speakable(upcoming.startAt, clinic.timezone)}.`, "CONFIRMED", { skipConsentCheck: true });
     return res.status(200).send("ok");
   }
 
-  if (RESCHEDULE_WORDS.includes(word)) {
+  if (isReschedule) {
     await requestReschedule(clinic.id, { ...patient, phone: from }, "SMS");
     await notifyClinic(clinic.id, "NEW_LEAD", "Reschedule request", "A patient asked to reschedule by text. Open the CRM to follow up.", "/crm");
     await sendSms(clinic, patient, `No problem. Call us any time at ${formatUsPhone(clinic.aiPhoneNumber)} and our assistant will find a new time.`, "REPLY", { skipConsentCheck: true });

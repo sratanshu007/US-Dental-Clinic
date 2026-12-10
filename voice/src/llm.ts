@@ -12,6 +12,7 @@ export interface ToolCall { id: string; type: "function"; function: { name: stri
 export type LlmEvent = { type: "text"; delta: string } | { type: "done"; toolCalls: ToolCall[]; text: string };
 
 export async function* chatStream(messages: Message[], tools: ToolDef[], signal: AbortSignal): AsyncGenerator<LlmEvent> {
+  const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
   const r = await fetch(`${config.llm.baseUrl}/chat/completions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${config.llm.apiKey}`, "Content-Type": "application/json" },
@@ -19,7 +20,7 @@ export async function* chatStream(messages: Message[], tools: ToolDef[], signal:
       model: config.llm.model, messages, tools, tool_choice: "auto", stream: true,
       temperature: config.llm.temperature, max_tokens: config.llm.maxTokens,
     }),
-    signal,
+    signal: reqSignal,
   });
   if (!r.ok || !r.body) throw new Error(`LLM request failed (${r.status})`);
   const reader = r.body.getReader();
@@ -97,12 +98,16 @@ export class SentenceSplitter {
       last = m.index + m[0].length;
     }
     this.buf = this.buf.slice(last);
-    // Early first clause: "Sure, let me check that for you, " -> speak "Sure, let me check that for you,"
+    // Early first clause: find the first delimiter at index >= 24 so a short "Sure, ..." doesn't block splitting
     if (this.emitted === 0 && out.length === 0) {
-      const c = this.buf.search(/[,;:—–]\s/);
-      if (c >= 24) {
-        out.push(this.buf.slice(0, c + 1).trim());
-        this.buf = this.buf.slice(c + 2);
+      const reClause = /[,;:—–]\s/g;
+      let cm: RegExpExecArray | null;
+      while ((cm = reClause.exec(this.buf))) {
+        if (cm.index >= 24) {
+          out.push(this.buf.slice(0, cm.index + 1).trim());
+          this.buf = this.buf.slice(cm.index + 2);
+          break;
+        }
       }
     }
     this.emitted += out.length;

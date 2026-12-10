@@ -46,7 +46,7 @@ export const TOOLS = {
     callbackPhone: str("Only if different from the number they are calling from."),
   }, ["interest"]),
   save_feedback: def("save_feedback", "Save the patient's rating (1-5) and comment about their visit.",
-    { rating: { type: "integer", minimum: 1, maximum: 5 }, comment: str() }),
+    { rating: { type: "integer", minimum: 1, maximum: 5 }, comment: str() }, ["rating"]),
   transfer_to_staff: def("transfer_to_staff", "Transfer the caller to a human at the clinic. Tell the caller you're transferring them first.", { reason: str() }),
   end_call: def("end_call", "Hang up after you have said goodbye."),
 } as const;

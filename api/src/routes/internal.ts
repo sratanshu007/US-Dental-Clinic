@@ -140,10 +140,10 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
       ? b.direction === "INBOUND"
         ? { known: true, isNew: patient.isNew, smsConsent: patient.smsConsent, hasDob: !!patient.dobHash }
         : {
-            known: true, isNew: patient.isNew, smsConsent: patient.smsConsent, firstName: patient.firstName, hasDob: !!patient.dobHash,
-            // Recall calls: roughly how long since the last visit ("about 7 months"), never the reason for it
-            monthsSinceVisit: purpose === "RECALL" && patient.lastVisitAt ? Math.max(1, Math.round((Date.now() - patient.lastVisitAt.getTime()) / (30.4 * 86400_000))) : undefined,
-          }
+          known: true, isNew: patient.isNew, smsConsent: patient.smsConsent, firstName: patient.firstName, hasDob: !!patient.dobHash,
+          // Recall calls: roughly how long since the last visit ("about 7 months"), never the reason for it
+          monthsSinceVisit: purpose === "RECALL" && patient.lastVisitAt ? Math.max(1, Math.round((Date.now() - patient.lastVisitAt.getTime()) / (30.4 * 86400_000))) : undefined,
+        }
       : null,
     missedAppointment,
     features: f,
@@ -165,15 +165,14 @@ async function setOutcome(callId: string, outcome: string, appointmentId?: strin
 }
 
 async function ownedAppointment(
-  call: { verifiedPatientId: string | null }, clinicId: string, phone: string | null, appointmentId: string,
+  call: { verifiedPatientId: string | null }, clinicId: string, _phone: string | null, appointmentId: string,
 ) {
-  if (!phone) throw new HttpError(403, "Caller ID unavailable — cannot change appointments");
   if (!call.verifiedPatientId) throw new HttpError(403, "Verify the caller with verify_caller first");
   const a = await db.query.appointments.findFirst({
     where: and(eq(schema.appointments.id, appointmentId), eq(schema.appointments.clinicId, clinicId)),
     with: { patient: true },
   });
-  if (!a || a.patient.phone !== phone || a.patientId !== call.verifiedPatientId) {
+  if (!a || a.patientId !== call.verifiedPatientId) {
     throw new HttpError(403, "That appointment is not on file for this caller");
   }
   return a;
@@ -198,7 +197,7 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       }).parse(args);
       let slots = a.date
         ? await getAvailability({ clinicId: clinic.id, date: a.date, serviceId: a.serviceId, providerId: a.providerId })
-        : await findNextSlots({ clinicId: clinic.id, serviceId: a.serviceId, providerId: a.providerId, partOfDay: a.partOfDay, limit: 4 });
+        : await findNextSlots({ clinicId: clinic.id, serviceId: a.serviceId, providerId: a.providerId, partOfDay: a.partOfDay, limit: 6 });
       if (a.date && a.partOfDay && a.partOfDay !== "any") {
         slots = slots.filter((s) => {
           const h = DateTime.fromISO(s.startAt).setZone(tz).hour;
@@ -287,16 +286,15 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         lastName: z.string().max(60).optional(),
         dateOfBirth: z.string().max(40).optional(),
       }).parse(args);
-      if (!phone) return res.json({ verified: false, message: "Caller ID unavailable. Offer to have the front desk call back." });
       if (call.verifiedPatientId) return res.json({ verified: true });
-      if (call.verifyAttempts >= MAX_VERIFY_ATTEMPTS) {
+      const [attemptRow] = await db.update(schema.calls)
+        .set({ verifyAttempts: sql`${schema.calls.verifyAttempts} + 1` })
+        .where(and(eq(schema.calls.id, call.id), sql`${schema.calls.verifyAttempts} < ${MAX_VERIFY_ATTEMPTS}`))
+        .returning({ verifyAttempts: schema.calls.verifyAttempts });
+      if (!attemptRow) {
         return res.json({ verified: false, locked: true, message: "Too many attempts. Do not share any details. Offer a callback from the front desk with save_inquiry." });
       }
-      const p = await db.query.patients.findFirst({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, phone)) });
-      const [{ verifyAttempts }] = await db.update(schema.calls)
-        .set({ verifyAttempts: sql`${schema.calls.verifyAttempts} + 1` })
-        .where(eq(schema.calls.id, call.id)).returning({ verifyAttempts: schema.calls.verifyAttempts });
-      const left = MAX_VERIFY_ATTEMPTS - verifyAttempts;
+      const left = MAX_VERIFY_ATTEMPTS - attemptRow.verifyAttempts;
       const fail = async (needs?: string) => {
         await log("IDENTITY_MISMATCH");
         if (left <= 0) {
@@ -305,11 +303,31 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         }
         return res.json({ verified: false, attemptsLeft: left, message: needs ?? "Details don't match our records. Do not share any appointment details. You may ask them to repeat once." });
       };
-      if (!p || !sameName(p.firstName, a.firstName)) return fail();
+
+      // Primary lookup by Caller ID phone; fallback to (clinicId + dobHash + firstName) if calling from alternate/blocked number
+      let p = phone
+        ? await db.query.patients.findFirst({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, phone)) })
+        : undefined;
+      const dob = normalizeDob(a.dateOfBirth);
+      if ((!p || !sameName(p.firstName, a.firstName)) && dob) {
+        const candidates = await db.query.patients.findMany({
+          where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.dobHash, dobHash(dob))),
+          limit: 5,
+        });
+        const matched = candidates.find((c) => sameName(c.firstName, a.firstName));
+        if (matched) p = matched;
+      }
+
+      if (!p || !sameName(p.firstName, a.firstName)) {
+        if (!phone && !dob) {
+          await db.update(schema.calls).set({ verifyAttempts: sql`GREATEST(0, ${schema.calls.verifyAttempts} - 1)` }).where(eq(schema.calls.id, call.id));
+          return res.json({ verified: false, needs: "dateOfBirth", message: "Ask for their date of birth (month, day and year), then call verify_caller again." });
+        }
+        return fail();
+      }
       if (p.dobHash) {
-        const dob = normalizeDob(a.dateOfBirth);
         if (!dob) { // Not counted as a miss: they just haven't said it yet
-          await db.update(schema.calls).set({ verifyAttempts: sql`${schema.calls.verifyAttempts} - 1` }).where(eq(schema.calls.id, call.id));
+          await db.update(schema.calls).set({ verifyAttempts: sql`GREATEST(0, ${schema.calls.verifyAttempts} - 1)` }).where(eq(schema.calls.id, call.id));
           return res.json({ verified: false, needs: "dateOfBirth", message: "Ask for their date of birth (month, day and year), then call verify_caller again." });
         }
         if (dobHash(dob) !== p.dobHash) return fail();
@@ -317,7 +335,7 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         if (!p.lastName) {
           // Only a first name on file: weakest case. Allow, but staff can add a DOB in the dashboard.
         } else if (!a.lastName) {
-          await db.update(schema.calls).set({ verifyAttempts: sql`${schema.calls.verifyAttempts} - 1` }).where(eq(schema.calls.id, call.id));
+          await db.update(schema.calls).set({ verifyAttempts: sql`GREATEST(0, ${schema.calls.verifyAttempts} - 1)` }).where(eq(schema.calls.id, call.id));
           return res.json({ verified: false, needs: "lastName", message: "Ask for their last name, then call verify_caller again." });
         } else if (!sameName(p.lastName, a.lastName)) return fail();
       }
@@ -328,7 +346,6 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
     }
 
     case "find_my_appointments": {
-      if (!phone) return res.json({ appointments: [], message: "Caller ID unavailable. Offer to have the front desk call back." });
       if (!call.verifiedPatientId) return res.json({ appointments: [], message: "Verify the caller first with verify_caller. Do not share any details yet." });
       return res.json({ appointments: await upcomingFor(clinic.id, call.verifiedPatientId, tz) });
     }
@@ -463,6 +480,7 @@ internalRouter.post("/calls/:id/end", ah(async (req, res) => {
   }).parse(req.body);
   const call = await db.query.calls.findFirst({ where: eq(schema.calls.id, req.params.id) });
   if (!call) throw notFound();
+  if (call.endedAt) return res.json({ ok: true });
   const q = b.quality ?? null;
   const reasons = q ? [
     q.toolFailures && `${q.toolFailures} failed lookup(s)`,
@@ -470,7 +488,7 @@ internalRouter.post("/calls/:id/end", ah(async (req, res) => {
     q.slowReplies && `${q.slowReplies} slow repl(ies), max ${q.maxReplyMs} ms`,
     q.slowTools && `${q.slowTools} slow lookup(s)`,
   ].filter(Boolean) as string[] : [];
-  await db.update(schema.calls).set({
+  const [updated] = await db.update(schema.calls).set({
     endedAt: new Date(),
     durationSec: b.durationSec ?? Math.round((Date.now() - call.startedAt.getTime()) / 1000),
     transcriptEnc: encrypt(b.transcript),
@@ -478,7 +496,8 @@ internalRouter.post("/calls/:id/end", ah(async (req, res) => {
     outcome: call.outcome ?? b.outcome ?? "INFO",
     qualityJson: q as Record<string, number> | null,
     needsReview: reasons.length > 0,
-  }).where(eq(schema.calls.id, call.id));
+  }).where(and(eq(schema.calls.id, call.id), sql`${schema.calls.endedAt} IS NULL`)).returning({ id: schema.calls.id });
+  if (!updated) return res.json({ ok: true });
   // Ops alert without any patient data: which clinic and call, and what went wrong
   if (reasons.length) void alert(`call-quality-${call.clinicId}`, `Call needs review (clinic ${call.clinicId}, call ${call.id}): ${reasons.join(", ")}`, 15);
   await missedCallTextBack(call, b.durationSec ?? null);

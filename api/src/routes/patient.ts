@@ -98,10 +98,14 @@ patientRouter.post("/:token/confirm", pageLimiter, ah(async (req, res) => {
   res.json(await linkDetails(link));
 }));
 
+const rescheduleRequested = new Set<string>();
+
 patientRouter.post("/:token/reschedule", pageLimiter, ah(async (req, res) => {
   const link = await requireSession(req);
   const details = await linkDetails(link);
   if (!details.appointment?.canReschedule) throw new HttpError(409, "Please call the office to change this appointment.");
+  if (rescheduleRequested.has(link.id)) return res.json({ ok: true });
+  rescheduleRequested.add(link.id);
   await requestReschedule(link.clinicId, link.patient, "LINK");
   await notifyClinic(link.clinicId, "NEW_LEAD", "Reschedule request", "A patient asked for a new time from their appointment link. Open the CRM to follow up.", "/crm");
   await audit(null, { action: "patient_link.reschedule_request", entity: "appointment", entityId: link.appointmentId ?? undefined, clinicId: link.clinicId, meta: { ip: req.ip } }, "patient");

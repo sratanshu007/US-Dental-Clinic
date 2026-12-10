@@ -101,6 +101,7 @@ crmRouter.get("/leads", ah(async (req, res) => {
   });
   const allTags = await db.execute(sql`select distinct jsonb_array_elements_text(tags) as tag from leads where clinic_id = ${clinicId} order by 1`);
   const sources = await db.selectDistinct({ s: schema.leads.source }).from(schema.leads).where(eq(schema.leads.clinicId, clinicId));
+  await audit(req, { action: "CRM_LIST_LEADS", clinicId, meta: { count: rows.length } });
   res.json({
     leads: rows.map((l) => leadView(l, l.tasks[0])),
     tags: (allTags.rows as { tag: string }[]).map((r) => r.tag),
@@ -209,6 +210,7 @@ crmRouter.get("/tasks", ah(async (req, res) => {
     orderBy: [asc(T.doneAt), asc(T.dueAt)],
     limit: 500,
   });
+  await audit(req, { action: "CRM_LIST_TASKS", clinicId, meta: { count: rows.length } });
   res.json(rows.map((t) => ({
     id: t.id, title: t.title, type: t.type, dueAt: t.dueAt, doneAt: t.doneAt, overdue: !t.doneAt && t.dueAt < now,
     owner: t.owner ? { id: t.owner.id, name: t.owner.name } : null,

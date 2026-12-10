@@ -40,9 +40,10 @@ export function forgetUser(userId: string) { userCache.delete(userId); }
 async function currentUser(id: string) {
   const c = userCache.get(id);
   if (c && Date.now() - c.at < 15_000) return c;
-  const u = await db.query.users.findFirst({ where: eq(schema.users.id, id) });
+  const u = await db.query.users.findFirst({ where: eq(schema.users.id, id), with: { clinic: { columns: { active: true } } } });
   if (!u) return null;
-  const v = { at: Date.now(), active: u.active, ver: u.tokenVersion, role: u.role as Role, clinicId: u.clinicId, totp: u.totpEnabled };
+  const clinicActive = u.clinic ? u.clinic.active : true;
+  const v = { at: Date.now(), active: u.active && clinicActive, ver: u.tokenVersion, role: u.role as Role, clinicId: u.clinicId, totp: u.totpEnabled };
   userCache.set(id, v);
   return v;
 }

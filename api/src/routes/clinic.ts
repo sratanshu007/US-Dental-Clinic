@@ -28,7 +28,8 @@ clinicRouter.use(requireAuth);
 
 const ownerOnly = requireRole("CLINIC_OWNER", "SUPER_ADMIN");
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
-const hhmm = z.string().regex(/^\d{2}:\d{2}$/);
+const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+const VALID_APPT_STATUS = new Set(["BOOKED", "CONFIRMED", "SHOWED", "NO_SHOW", "CANCELLED", "RESCHEDULED"]);
 
 const patientView = (p: typeof schema.patients.$inferSelect) => ({
   id: p.id, phone: p.phone, firstName: p.firstName, lastName: p.lastName, email: p.email, isNew: p.isNew,
@@ -100,7 +101,9 @@ clinicRouter.get("/appointments", ah(async (req, res) => {
   const from = DateTime.fromISO(q.from ?? DateTime.now().setZone(clinic.timezone).toISODate()!, { zone: clinic.timezone }).startOf("day");
   const to = DateTime.fromISO(q.to ?? from.toISODate()!, { zone: clinic.timezone }).endOf("day");
   // status=OPEN means "waiting / not marked yet"
-  const statuses = q.status?.split(",").flatMap((s) => (s === "OPEN" ? ["BOOKED", "CONFIRMED"] : [s])).filter(Boolean) as any[] | undefined;
+  const rawStatuses = q.status?.split(",").flatMap((s) => (s === "OPEN" ? ["BOOKED", "CONFIRMED"] : [s])).filter(Boolean);
+  if (rawStatuses?.some((s) => !VALID_APPT_STATUS.has(s))) throw badRequest("Invalid status filter");
+  const statuses = rawStatuses as any[] | undefined;
   let rows = await db.query.appointments.findMany({
     where: and(
       eq(schema.appointments.clinicId, clinicId),
@@ -313,6 +316,7 @@ clinicRouter.get("/calls", ah(async (req, res) => {
     rows = rows.filter((c) => [c.patient?.firstName, c.patient?.lastName].filter(Boolean).join(" ").toLowerCase().includes(term) ||
       (digits.length >= 3 && (c.fromNumber.includes(digits) || c.toNumber.includes(digits))));
   }
+  await audit(req, { action: "LIST_CALLS", clinicId, meta: { count: rows.length } });
   res.json(rows.map((c) => ({
     id: c.id, direction: c.direction, purpose: c.purpose, fromNumber: c.fromNumber, toNumber: c.toNumber, startedAt: c.startedAt,
     durationSec: c.durationSec, outcome: c.outcome, needsReview: c.needsReview, hasRecording: !!c.recordingPath,
@@ -501,7 +505,7 @@ clinicRouter.patch("/settings", ownerOnly, ah(async (req, res) => {
   const b = z.object({
     name: z.string().min(2).optional(),
     aiPhoneNumber: z.string().min(6).max(30).optional(),
-    transferNumber: z.string().nullable().optional(),
+    transferNumber: z.preprocess((v) => (v === "" ? null : v), z.string().nullable().optional()),
     timezone: z.string().optional(),
     address: z.string().nullable().optional(),
     website: z.string().nullable().optional(),
@@ -657,7 +661,7 @@ clinicRouter.get("/audit-logs", ownerOnly, ah(async (req, res) => {
 
 clinicRouter.get("/next-slots", ah(async (req, res) => {
   const clinicId = clinicScope(req);
-  const q = z.object({ serviceId: z.string().optional(), providerId: z.string().optional(), limit: z.coerce.number().optional() }).parse(req.query);
+  const q = z.object({ serviceId: z.string().optional(), providerId: z.string().optional(), limit: z.coerce.number().int().min(1).max(50).optional() }).parse(req.query);
   res.json(await findNextSlots({ clinicId, ...q }));
 }));
 

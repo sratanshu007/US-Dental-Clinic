@@ -97,8 +97,18 @@ authRouter.post(
     const user = await db.query.users.findFirst({ where: eq(schema.users.id, userId) });
     if (!user?.active || (user.lockedUntil && user.lockedUntil > new Date())) throw new HttpError(401, "Wrong code");
     if (!user?.totpSecretEnc || !verifyTotp(decrypt(user.totpSecretEnc)!, code)) {
+      if (user) {
+        const next = user.failedLogins + 1;
+        const lockedUntil = next >= config.maxFailedLogins ? new Date(Date.now() + config.lockoutMinutes * 60_000) : null;
+        await db.update(schema.users).set({ failedLogins: next, lockedUntil }).where(eq(schema.users.id, user.id));
+        forgetUser(user.id);
+      }
       await audit(req, { action: "MFA_FAILED", clinicId: user?.clinicId }, user?.email);
       throw new HttpError(401, "Wrong code");
+    }
+    if (user.failedLogins) {
+      await db.update(schema.users).set({ failedLogins: 0, lockedUntil: null }).where(eq(schema.users.id, user.id));
+      forgetUser(user.id);
     }
     await audit(req, { action: "LOGIN", clinicId: user.clinicId, meta: { mfa: true } }, user.email);
     res.json(await issueTokens(user, req.ip, req.headers["user-agent"]));
@@ -107,25 +117,26 @@ authRouter.post(
 
 authRouter.post(
   "/refresh",
+  loginLimiter,
   ah(async (req, res) => {
     const { refreshToken } = z.object({ refreshToken: z.string().max(200) }).parse(req.body);
-    const any = await db.query.sessions.findFirst({ where: eq(schema.sessions.refreshHash, sha256(refreshToken)) });
-    if (any?.revokedAt) {
-      // A refresh token that was already rotated is being used again: it was copied. Sign this user out everywhere.
-      const recent = Date.now() - any.revokedAt.getTime() < 10_000; // two tabs refreshing at once is not theft
-      if (!recent) {
+    const hash = sha256(refreshToken);
+    const [revoked] = await db
+      .update(schema.sessions)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(schema.sessions.refreshHash, hash), sql`${schema.sessions.revokedAt} IS NULL`, sql`${schema.sessions.expiresAt} > now()`))
+      .returning();
+    if (!revoked) {
+      const any = await db.query.sessions.findFirst({ where: eq(schema.sessions.refreshHash, hash) });
+      if (any?.revokedAt && Date.now() - any.revokedAt.getTime() >= 10_000) {
         await revokeAllSessions(any.userId);
         await audit(req, { action: "REFRESH_TOKEN_REUSE", entity: "user", entityId: any.userId }, "system");
         void alert(`reuse:${any.userId}`, `Reused refresh token detected — user ${any.userId} signed out everywhere.`);
       }
       throw new HttpError(401, "Session expired");
     }
-    const session = any && !any.revokedAt && any.expiresAt > new Date() ? any : null;
-    if (!session) throw new HttpError(401, "Session expired");
-    const user = await db.query.users.findFirst({ where: eq(schema.users.id, session.userId) });
+    const user = await db.query.users.findFirst({ where: eq(schema.users.id, revoked.userId) });
     if (!user?.active) throw new HttpError(401, "Account disabled");
-    // Rotate: old refresh token can't be reused
-    await db.update(schema.sessions).set({ revokedAt: new Date() }).where(eq(schema.sessions.id, session.id));
     res.json(await issueTokens(user, req.ip, req.headers["user-agent"]));
   }),
 );
@@ -175,6 +186,7 @@ authRouter.post(
 authRouter.post(
   "/mfa/enable",
   requireAuth,
+  loginLimiter,
   ah(async (req, res) => {
     const { code } = z.object({ code: z.string() }).parse(req.body);
     const user = await db.query.users.findFirst({ where: eq(schema.users.id, req.user!.id) });

@@ -61,7 +61,10 @@ export interface CallQuality {
 }
 
 export async function endCall(callId: string, transcript: string, summary: string | null, durationSec: number, quality?: CallQuality): Promise<void> {
-  try { await post(`/calls/${callId}/end`, { transcript, summary, durationSec, quality }); } catch { /* best effort */ }
+  try {
+    const r = await post(`/calls/${callId}/end`, { transcript, summary, durationSec, quality });
+    if (!r.ok) console.error("[api] endCall failed", r.status);
+  } catch (e) { console.error("[api] endCall error", (e as Error).message); }
 }
 
 /** Send the call recording (WAV) to the API, which encrypts and stores it. */
@@ -78,7 +81,10 @@ export async function uploadRecording(callId: string, wav: Buffer): Promise<void
 }
 
 export async function taskResult(taskId: string, status: string, error: string | null = null): Promise<void> {
-  try { await post(`/tasks/${encodeURIComponent(taskId)}/result`, { status, error }); } catch { /* best effort */ }
+  try {
+    const r = await post(`/tasks/${encodeURIComponent(taskId)}/result`, { status, error });
+    if (!r.ok) console.error("[api] taskResult failed", r.status);
+  } catch (e) { console.error("[api] taskResult error", (e as Error).message); }
 }
 
 export async function apiReady(): Promise<boolean> {

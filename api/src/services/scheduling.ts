@@ -66,16 +66,17 @@ export async function getAvailability(opts: {
   if (opts.providerId) providers = providers.filter((p) => p.id === opts.providerId);
   if (opts.providerId && !providers.length) throw badRequest("Unknown provider");
 
-  const booked = (
-    await q.query.appointments.findMany({
-      where: and(
-        eq(schema.appointments.clinicId, clinic.id),
-        inArray(schema.appointments.status, [...ACTIVE_STATUSES]),
-        lt(schema.appointments.startAt, dayEnd.toJSDate()),
-        gte(schema.appointments.endAt, dayStart.toJSDate()),
-      ),
-    })
-  ).filter((a) => a.id !== opts.excludeAppointmentId)
+  const allDayAppts = await q.query.appointments.findMany({
+    where: and(
+      eq(schema.appointments.clinicId, clinic.id),
+      lt(schema.appointments.startAt, dayEnd.toJSDate()),
+      gte(schema.appointments.endAt, dayStart.toJSDate()),
+    ),
+    columns: { id: true, providerId: true, startAt: true, endAt: true, pmsAptNum: true, status: true },
+  });
+  const activeSet = new Set<string>(ACTIVE_STATUSES);
+  const booked = allDayAppts
+    .filter((a) => a.id !== opts.excludeAppointmentId && activeSet.has(a.status))
     .map((a) => ({ id: a.id, providerId: a.providerId, startAt: a.startAt, endAt: a.endAt }));
 
   // Busy times from the clinic's practice software (Open Dental). A null provider blocks everyone.
@@ -87,12 +88,11 @@ export async function getAvailability(opts: {
     ),
   });
   // Our own bookings that were pushed to the PMS come back as busy blocks; don't count them twice.
-  const pushed = new Set((await q.query.appointments.findMany({
-    where: and(eq(schema.appointments.clinicId, clinic.id), lt(schema.appointments.startAt, dayEnd.toJSDate()), gte(schema.appointments.endAt, dayStart.toJSDate())),
-    columns: { pmsAptNum: true, id: true },
-  })).filter((a) => a.pmsAptNum !== null && a.id !== opts.excludeAppointmentId).map((a) => a.pmsAptNum));
+  const pushed = new Set(
+    allDayAppts.filter((a) => a.pmsAptNum !== null && a.id !== opts.excludeAppointmentId).map((a) => a.pmsAptNum),
+  );
   const excludedAptNum = opts.excludeAppointmentId
-    ? (await q.query.appointments.findFirst({ where: eq(schema.appointments.id, opts.excludeAppointmentId), columns: { pmsAptNum: true } }))?.pmsAptNum ?? null
+    ? allDayAppts.find((a) => a.id === opts.excludeAppointmentId)?.pmsAptNum ?? null
     : null;
   for (const b of pmsBusy) {
     if (pushed.has(b.pmsAptNum) || b.pmsAptNum === excludedAptNum) continue;
@@ -104,16 +104,12 @@ export async function getAvailability(opts: {
   const earliest = DateTime.now().plus({ minutes: 30 }); // don't offer slots starting in < 30 min
   const slots: Slot[] = [];
 
-  // Slot Management: if the clinic has created any slots in clinic_slots, ONLY offer & book open slots with remaining capacity.
-  const hasManagedSlots = await q.query.clinicSlots.findFirst({
-    where: eq(schema.clinicSlots.clinicId, clinic.id),
-    columns: { id: true },
+  // Slot Management: if this date has rows in clinic_slots, use them; otherwise fall back to businessHours.
+  const daySlots = await q.query.clinicSlots.findMany({
+    where: and(eq(schema.clinicSlots.clinicId, clinic.id), eq(schema.clinicSlots.date, opts.date)),
   });
 
-  if (hasManagedSlots) {
-    const daySlots = await q.query.clinicSlots.findMany({
-      where: and(eq(schema.clinicSlots.clinicId, clinic.id), eq(schema.clinicSlots.date, opts.date)),
-    });
+  if (daySlots.length > 0) {
     daySlots.sort((a, b) => a.time.localeCompare(b.time));
     for (const cs of daySlots) {
       if (!cs.isOpen || cs.capacity <= 0) continue;
@@ -121,13 +117,15 @@ export async function getAvailability(opts: {
       if (!s.isValid || s < earliest) continue;
       const start = s.toJSDate();
       const end = s.plus({ minutes: duration }).toJSDate();
-      const takenCount = booked.filter((a) => overlaps(start, end, a.startAt, a.endAt)).length;
-      if (takenCount >= cs.capacity) continue;
+      const relevantBooked = opts.providerId
+        ? booked.filter((a) => (a.providerId === opts.providerId || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt))
+        : booked.filter((a) => overlaps(start, end, a.startAt, a.endAt));
+      if (relevantBooked.length >= cs.capacity) continue;
 
       const freeProvider = providers.length
-        ? providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt))) ??
-          providers[takenCount % providers.length]
+        ? providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt)))
         : null;
+      if (providers.length && !freeProvider) continue;
       slots.push({
         startAt: start.toISOString(),
         endAt: end.toISOString(),
@@ -176,23 +174,133 @@ export async function findNextSlots(opts: {
 }): Promise<Slot[]> {
   const clinic = await getClinic(opts.clinicId);
   const tz = clinic.timezone;
-  const limit = opts.limit ?? 3;
-  let day = opts.fromDate ? DateTime.fromISO(opts.fromDate, { zone: tz }) : DateTime.now().setZone(tz);
+  const limit = opts.limit ?? 6;
+  const totalDays = opts.days ?? 14;
+  const startDay = opts.fromDate ? DateTime.fromISO(opts.fromDate, { zone: tz }).startOf("day") : DateTime.now().setZone(tz).startOf("day");
+  const endDay = startDay.plus({ days: totalDays });
+  const dateList = Array.from({ length: totalDays }, (_, i) => startDay.plus({ days: i }).toISODate()!);
+
+  // Single parallel batch fetch for the entire window instead of N*7 sequential queries
+  const [duration, allProviders, allAppts, allPmsBusy, allManagedSlots] = await Promise.all([
+    serviceDuration(clinic, opts.serviceId),
+    db.query.providers.findMany({ where: and(eq(schema.providers.clinicId, clinic.id), eq(schema.providers.active, true)) }),
+    db.query.appointments.findMany({
+      where: and(
+        eq(schema.appointments.clinicId, clinic.id),
+        lt(schema.appointments.startAt, endDay.toJSDate()),
+        gte(schema.appointments.endAt, startDay.toJSDate()),
+      ),
+      columns: { id: true, providerId: true, startAt: true, endAt: true, pmsAptNum: true, status: true },
+    }),
+    db.query.pmsBusyBlocks.findMany({
+      where: and(
+        eq(schema.pmsBusyBlocks.clinicId, clinic.id),
+        lt(schema.pmsBusyBlocks.startAt, endDay.toJSDate()),
+        gte(schema.pmsBusyBlocks.endAt, startDay.toJSDate()),
+      ),
+    }),
+    db.query.clinicSlots.findMany({
+      where: and(eq(schema.clinicSlots.clinicId, clinic.id), inArray(schema.clinicSlots.date, dateList)),
+    }),
+  ]);
+
+  let providers = allProviders;
+  if (opts.providerId) providers = providers.filter((p) => p.id === opts.providerId);
+  if (opts.providerId && !providers.length) throw badRequest("Unknown provider");
+
+  const activeSet = new Set<string>(ACTIVE_STATUSES);
+  const booked = allAppts
+    .filter((a) => a.id !== opts.excludeAppointmentId && activeSet.has(a.status))
+    .map((a) => ({ id: a.id, providerId: a.providerId, startAt: a.startAt, endAt: a.endAt }));
+  const pushed = new Set(allAppts.filter((a) => a.pmsAptNum !== null && a.id !== opts.excludeAppointmentId).map((a) => a.pmsAptNum));
+  const excludedAptNum = opts.excludeAppointmentId
+    ? allAppts.find((a) => a.id === opts.excludeAppointmentId)?.pmsAptNum ?? null
+    : null;
+  for (const b of allPmsBusy) {
+    if (pushed.has(b.pmsAptNum) || b.pmsAptNum === excludedAptNum) continue;
+    booked.push({ id: `pms:${b.pmsAptNum}`, providerId: b.providerId, startAt: b.startAt, endAt: b.endAt });
+  }
+
+  const slotsByDate = new Map<string, typeof allManagedSlots>();
+  for (const cs of allManagedSlots) {
+    const arr = slotsByDate.get(cs.date) ?? [];
+    arr.push(cs);
+    slotsByDate.set(cs.date, arr);
+  }
+
+  const earliest = DateTime.now().plus({ minutes: 30 });
+  const pod = opts.partOfDay ?? "any";
+  const matchesPod = (hour: number) =>
+    pod === "any" || (pod === "morning" && hour < 12) || (pod === "afternoon" && hour >= 12 && hour < 17) || (pod === "evening" && hour >= 17);
+
+  const perDaySlots: Slot[][] = [];
+  for (const iso of dateList) {
+    const windows = openWindows(clinic.businessHours, iso, tz);
+    if (!windows.length) continue;
+    const dayManaged = slotsByDate.get(iso) ?? [];
+    const dayFree: Slot[] = [];
+    if (dayManaged.length > 0) {
+      dayManaged.sort((a, b) => a.time.localeCompare(b.time));
+      for (const cs of dayManaged) {
+        if (!cs.isOpen || cs.capacity <= 0) continue;
+        const s = DateTime.fromISO(`${iso}T${cs.time}`, { zone: tz });
+        if (!s.isValid || s < earliest || !matchesPod(s.hour)) continue;
+        const start = s.toJSDate();
+        const end = s.plus({ minutes: duration }).toJSDate();
+        const rel = opts.providerId
+          ? booked.filter((a) => (a.providerId === opts.providerId || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt))
+          : booked.filter((a) => overlaps(start, end, a.startAt, a.endAt));
+        if (rel.length >= cs.capacity) continue;
+        const freeProvider = providers.length
+          ? providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt)))
+          : null;
+        if (providers.length && !freeProvider) continue;
+        dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: freeProvider?.id ?? null, providerName: freeProvider?.name ?? null });
+      }
+    } else {
+      for (const [wStart, wEnd] of windows) {
+        for (let s = wStart; s.plus({ minutes: duration }) <= wEnd; s = s.plus({ minutes: clinic.slotMinutes })) {
+          if (s < earliest || !matchesPod(s.hour)) continue;
+          const start = s.toJSDate();
+          const end = s.plus({ minutes: duration }).toJSDate();
+          if (!providers.length) {
+            if (!booked.some((a) => overlaps(start, end, a.startAt, a.endAt))) {
+              dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: null, providerName: null });
+            }
+          } else {
+            const free = providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt)));
+            if (free) dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: free.id, providerName: free.name });
+          }
+        }
+      }
+    }
+    if (dayFree.length) perDaySlots.push(dayFree);
+  }
+
+  // First pick up to 2 per day for spread across days, then fill up to `limit` with remaining same-day slots
   const out: Slot[] = [];
-  for (let i = 0; i < (opts.days ?? 14) && out.length < limit; i++, day = day.plus({ days: 1 })) {
-    const slots = await getAvailability({ ...opts, date: day.toISODate()! });
-    for (const s of slots) {
-      const hour = DateTime.fromISO(s.startAt).setZone(tz).hour;
-      const pod = opts.partOfDay ?? "any";
-      if (pod === "morning" && hour >= 12) continue;
-      if (pod === "afternoon" && (hour < 12 || hour >= 17)) continue;
-      if (pod === "evening" && hour < 17) continue;
+  const used = new Set<string>();
+  for (const dayFree of perDaySlots) {
+    for (const s of dayFree.slice(0, 2)) {
+      if (out.length >= limit) break;
       out.push(s);
-      // Spread suggestions: at most 2 per day
-      if (out.filter((o) => o.startAt.slice(0, 10) === s.startAt.slice(0, 10)).length >= 2) break;
+      used.add(s.startAt);
+    }
+    if (out.length >= limit) break;
+  }
+  if (out.length < limit) {
+    for (const dayFree of perDaySlots) {
+      for (const s of dayFree) {
+        if (out.length >= limit) break;
+        if (!used.has(s.startAt)) {
+          out.push(s);
+          used.add(s.startAt);
+        }
+      }
       if (out.length >= limit) break;
     }
   }
+  out.sort((a, b) => Date.parse(a.startAt) - Date.parse(b.startAt));
   return out;
 }
 
@@ -280,11 +388,34 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
       consentSource: input.source,
     }, tx);
 
+    // Prevent accidental duplicate booking for the same patient at an overlapping time
+    const dup = await tx.query.appointments.findFirst({
+      where: and(
+        eq(schema.appointments.clinicId, clinic.id),
+        eq(schema.appointments.patientId, patient.id),
+        inArray(schema.appointments.status, [...ACTIVE_STATUSES]),
+        lt(schema.appointments.startAt, new Date(slot.endAt)),
+        gte(schema.appointments.endAt, new Date(slot.startAt)),
+      ),
+      columns: { id: true },
+    });
+    if (dup && dup.id !== input.rescheduledFromId) {
+      throw new HttpError(409, "Patient already has an appointment at that time");
+    }
+
     if (input.rescheduledFromId) {
-      await tx
+      const updated = await tx
         .update(schema.appointments)
         .set({ status: "RESCHEDULED", statusChangedAt: new Date() })
-        .where(and(eq(schema.appointments.id, input.rescheduledFromId), eq(schema.appointments.clinicId, clinic.id)));
+        .where(
+          and(
+            eq(schema.appointments.id, input.rescheduledFromId),
+            eq(schema.appointments.clinicId, clinic.id),
+            inArray(schema.appointments.status, [...ACTIVE_STATUSES]),
+          ),
+        )
+        .returning({ id: schema.appointments.id });
+      if (!updated.length) throw new HttpError(409, "That appointment can no longer be rescheduled");
       await cancelOpenTasks(input.rescheduledFromId, tx);
     }
 
@@ -334,36 +465,42 @@ export async function setAppointmentStatus(
   status: "BOOKED" | "CONFIRMED" | "SHOWED" | "NO_SHOW" | "CANCELLED",
 ): Promise<Appointment> {
   const clinic = await getClinic(clinicId);
-  const existing = await db.query.appointments.findFirst({
-    where: and(eq(schema.appointments.id, appointmentId), eq(schema.appointments.clinicId, clinicId)),
-  });
-  if (!existing) throw notFound("Appointment not found");
-
-  const [appt] = await db
-    .update(schema.appointments)
-    .set({ status, statusChangedAt: new Date(), confirmedAt: status === "CONFIRMED" ? new Date() : existing.confirmedAt })
-    .where(eq(schema.appointments.id, appointmentId))
-    .returning();
-
-  await cancelOpenTasks(appointmentId);
-  if (status === "CANCELLED") queuePmsPush(clinic, appointmentId);
-  const now = DateTime.now().setZone(clinic.timezone);
-  const f = features(clinic);
-
-  if (status === "NO_SHOW" && clinic.noShowFollowUp && f.noShowCalls) {
-    const at = nextCallingTime(now.plus({ minutes: clinic.noShowDelayMinutes }), clinic.callingHoursStart, clinic.callingHoursEnd);
-    await db.insert(schema.outboundTasks).values({
-      clinicId, patientId: appt.patientId, appointmentId, purpose: "NO_SHOW_REBOOK", channel: "CALL", nextAttemptAt: at.toJSDate(),
+  const { appt, changed } = await db.transaction(async (tx) => {
+    const existing = await tx.query.appointments.findFirst({
+      where: and(eq(schema.appointments.id, appointmentId), eq(schema.appointments.clinicId, clinicId)),
     });
-  }
-  if (status === "SHOWED") {
-    await db.update(schema.patients).set({ isNew: false, lastVisitAt: appt.startAt }).where(eq(schema.patients.id, appt.patientId));
-    if (clinic.feedbackEnabled && f.feedback) {
-      const at = nextCallingTime(now.plus({ minutes: clinic.feedbackDelayMinutes }), clinic.callingHoursStart, clinic.callingHoursEnd);
-      await db.insert(schema.outboundTasks).values({
-        clinicId, patientId: appt.patientId, appointmentId, purpose: "FEEDBACK", channel: clinic.feedbackChannel, nextAttemptAt: at.toJSDate(),
+    if (!existing) throw notFound("Appointment not found");
+    if (existing.status === status) return { appt: existing, changed: false };
+
+    const [updated] = await tx
+      .update(schema.appointments)
+      .set({ status, statusChangedAt: new Date(), confirmedAt: status === "CONFIRMED" ? new Date() : existing.confirmedAt })
+      .where(and(eq(schema.appointments.id, appointmentId), eq(schema.appointments.clinicId, clinicId), sql`${schema.appointments.status} <> ${status}`))
+      .returning();
+    if (!updated) return { appt: existing, changed: false };
+
+    await cancelOpenTasks(appointmentId, tx);
+    const now = DateTime.now().setZone(clinic.timezone);
+    const f = features(clinic);
+
+    if (status === "NO_SHOW" && clinic.noShowFollowUp && f.noShowCalls) {
+      const at = nextCallingTime(now.plus({ minutes: clinic.noShowDelayMinutes }), clinic.callingHoursStart, clinic.callingHoursEnd);
+      await tx.insert(schema.outboundTasks).values({
+        clinicId, patientId: updated.patientId, appointmentId, purpose: "NO_SHOW_REBOOK", channel: "CALL", nextAttemptAt: at.toJSDate(),
       });
     }
-  }
+    if (status === "SHOWED") {
+      await tx.update(schema.patients).set({ isNew: false, lastVisitAt: updated.startAt }).where(eq(schema.patients.id, updated.patientId));
+      if (clinic.feedbackEnabled && f.feedback) {
+        const at = nextCallingTime(now.plus({ minutes: clinic.feedbackDelayMinutes }), clinic.callingHoursStart, clinic.callingHoursEnd);
+        await tx.insert(schema.outboundTasks).values({
+          clinicId, patientId: updated.patientId, appointmentId, purpose: "FEEDBACK", channel: clinic.feedbackChannel, nextAttemptAt: at.toJSDate(),
+        });
+      }
+    }
+    return { appt: updated, changed: true };
+  });
+
+  if (changed && status === "CANCELLED") queuePmsPush(clinic, appointmentId);
   return appt;
 }
