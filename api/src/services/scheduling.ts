@@ -4,7 +4,7 @@ import { db, schema } from "../db";
 import type { Appointment, Clinic, Patient } from "../db/schema";
 import { encrypt } from "../lib/crypto";
 import { badRequest, HttpError, notFound } from "../lib/http";
-import { dobHash, normalizeDob } from "../lib/identity";
+import { dobHash, normalizeDob, sameName } from "../lib/identity";
 import { nextCallingTime, openWindows, speakable } from "../lib/time";
 import { notifyClinic } from "./notify";
 import { sendSms } from "./sms";
@@ -314,14 +314,37 @@ export async function upsertPatient(
   } = {},
   q: Q = db,
 ): Promise<Patient> {
-  const existing = await q.query.patients.findFirst({
+  const candidates = await q.query.patients.findMany({
     where: and(eq(schema.patients.clinicId, clinicId), eq(schema.patients.phone, phone)),
   });
   const { dateOfBirth, insurance, consentSource, ...plain } = data;
-  const extra: Partial<Patient> = {};
   const dob = normalizeDob(dateOfBirth);
+  const targetDobHash = dob ? dobHash(dob) : null;
+
+  // Multi-person phone support: match existing patient by DOB/name, or reuse an unnamed placeholder, else insert new row
+  let existing: Patient | undefined;
+  if (candidates.length) {
+    if (plain.firstName) {
+      existing = candidates.find(
+        (c) =>
+          c.firstName &&
+          sameName(c.firstName, plain.firstName!) &&
+          (!targetDobHash || !c.dobHash || c.dobHash === targetDobHash),
+      );
+    } else if (targetDobHash) {
+      existing = candidates.find((c) => c.dobHash === targetDobHash);
+    }
+    if (!existing && (plain.firstName || targetDobHash)) {
+      existing = candidates.find((c) => !c.firstName && !c.dobHash);
+    }
+    if (!existing && !plain.firstName && !targetDobHash) {
+      existing = candidates[0];
+    }
+  }
+
+  const extra: Partial<Patient> = {};
   // Never overwrite a DOB already on file from a phone call (that would let a caller re-key the identity check)
-  if (dob && !existing?.dobHash) { extra.dobHash = dobHash(dob); extra.dobEnc = encrypt(dob); }
+  if (dob && !existing?.dobHash) { extra.dobHash = targetDobHash!; extra.dobEnc = encrypt(dob); }
   if (insurance) extra.insuranceEnc = encrypt(insurance.slice(0, 200));
   if (plain.callConsent === true) {
     extra.callConsentAt = new Date();

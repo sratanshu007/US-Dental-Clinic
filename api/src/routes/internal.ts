@@ -224,11 +224,6 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         callbackPhone: z.string().optional(),
       }).parse(args);
       const bookPhone = phone ?? normalizeUsPhone(a.callbackPhone);
-      // An unverified caller may book, but may not rename an existing patient record on this number.
-      const onFile = bookPhone
-        ? await db.query.patients.findFirst({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, bookPhone)) })
-        : null;
-      const mayEdit = !onFile || call.verifiedPatientId === onFile.id;
       if (a.dateOfBirth && !normalizeDob(a.dateOfBirth)) {
         return res.json({ ok: false, error: "That date of birth didn't sound right. Ask again for month, day and year." });
       }
@@ -236,17 +231,21 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       try {
         const appt = await bookAppointment({
           clinicId: clinic.id, patientPhone: bookPhone,
-          firstName: mayEdit || !onFile?.firstName ? a.firstName : undefined,
-          lastName: mayEdit || !onFile?.lastName ? a.lastName : undefined,
+          firstName: a.firstName,
+          lastName: a.lastName,
           startAt: a.startAt, serviceId: a.serviceId, providerId: a.providerId, reason: a.reason,
-          smsConsent: mayEdit || !onFile ? a.smsConsent : undefined,
+          smsConsent: a.smsConsent,
           // Only when the caller said yes to calls about their visit, including automated calls (TCPA)
-          callConsent: a.callConsent === true && mayEdit ? true : undefined,
+          callConsent: a.callConsent === true ? true : undefined,
           dateOfBirth: a.dateOfBirth,
-          insurance: mayEdit ? a.insurance : undefined,
+          insurance: a.insurance,
           source: call.direction === "INBOUND" ? "AI_CALL" : "AI_OUTBOUND",
         });
-        await db.update(schema.calls).set({ patientId: appt.patientId }).where(eq(schema.calls.id, call.id));
+        await db.update(schema.calls).set({
+          patientId: appt.patientId,
+          verifiedPatientId: appt.patientId,
+          verifiedAt: new Date(),
+        }).where(eq(schema.calls.id, call.id));
         await setOutcome(call.id, "BOOKED", appt.id);
         // CRM: move an open lead to "Appointment booked", or add new patients as a contact
         const when = speakable(appt.startAt, tz);
@@ -304,11 +303,15 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         return res.json({ verified: false, attemptsLeft: left, message: needs ?? "Details don't match our records. Do not share any appointment details. You may ask them to repeat once." });
       };
 
-      // Primary lookup by Caller ID phone; fallback to (clinicId + dobHash + firstName) if calling from alternate/blocked number
-      let p = phone
-        ? await db.query.patients.findFirst({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, phone)) })
-        : undefined;
+      // Primary lookup by Caller ID phone (supports multiple family/patients on one number);
+      // fallback to (clinicId + dobHash + firstName) if calling from alternate/blocked number
+      const phoneMatches = phone
+        ? await db.query.patients.findMany({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, phone)) })
+        : [];
       const dob = normalizeDob(a.dateOfBirth);
+      let p = phoneMatches.find(
+        (c) => c.firstName && sameName(c.firstName, a.firstName) && (!dob || !c.dobHash || c.dobHash === dobHash(dob)),
+      ) ?? phoneMatches.find((c) => c.firstName && sameName(c.firstName, a.firstName));
       if ((!p || !sameName(p.firstName, a.firstName)) && dob) {
         const candidates = await db.query.patients.findMany({
           where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.dobHash, dobHash(dob))),

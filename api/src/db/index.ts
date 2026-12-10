@@ -61,6 +61,8 @@ export async function ensureSchema(): Promise<void> {
     );`,
     `CREATE UNIQUE INDEX IF NOT EXISTS "clinic_slots_clinic_date_time_idx" ON "clinic_slots" USING btree ("clinic_id","date","time");`,
     `CREATE INDEX IF NOT EXISTS "clinic_slots_clinic_date_idx" ON "clinic_slots" USING btree ("clinic_id","date");`,
+    `DROP INDEX IF EXISTS "patients_clinic_phone";`,
+    `CREATE INDEX IF NOT EXISTS "patients_clinic_phone" ON "patients" USING btree ("clinic_id","phone");`,
   ];
   for (const sql of statements) {
     try {

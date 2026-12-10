@@ -71,10 +71,16 @@ webhookRouter.post("/plivo/sms", ah(async (req, res) => {
     return res.status(200).send("ok");
   }
 
+  const phonePatients = await db.query.patients.findMany({
+    where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, from)),
+    columns: { id: true },
+  });
+  const patientIds = phonePatients.length ? phonePatients.map((p) => p.id) : [patient.id];
+
   const upcoming = await db.query.appointments.findFirst({
     where: and(
       eq(schema.appointments.clinicId, clinic.id),
-      eq(schema.appointments.patientId, patient.id),
+      inArray(schema.appointments.patientId, patientIds),
       gte(schema.appointments.startAt, new Date()),
       inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"]),
     ),

@@ -206,7 +206,7 @@ export const patients = pgTable("patients", {
   notesEnc: text("notes_enc"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}, (t) => [uniqueIndex("patients_clinic_phone").on(t.clinicId, t.phone)]);
+}, (t) => [index("patients_clinic_phone").on(t.clinicId, t.phone)]);
 
 export const appointments = pgTable("appointments", {
   id: id(),
