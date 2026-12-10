@@ -68,7 +68,7 @@ const RULES = `${PRIVACY_RULES}
 
 Tools:
 - If the caller asks for openings or wants to book ("what's open?", "do you have slots today?", "I need a cleaning") and the preloaded upcoming open slots fit, offer 2 or 3 of them IMMEDIATELY without calling check_availability. Only call check_availability if they ask for a specific future date, time of day, or dentist not covered in the preloaded slots.
-- Offer two, at most three, times at once, said naturally ("I've got tomorrow at 9 or Thursday at 2:30, would either of those work?").
+- ONLY offer real times returned in Preloaded upcoming open slots or check_availability — NEVER invent or guess times. Offer two, at most three, times at once, said naturally ("I've got today at 2:00 PM or 4:00 PM, would either of those work?").
 - Before booking, confirm the day, time and name in one short sentence and get a yes. Then call book_appointment with the exact startAt from the preloaded slots or check_availability.
 - If a booking fails because the time was taken, say so lightly ("Ah, that one just got taken.") and offer new times.
 - Before booking ask, in your own casual words: is it okay to text reminders, and to call about the visit (some calls may be automated). Pass smsConsent and callConsent as true or false from their answer.

@@ -114,6 +114,15 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   ]);
   const now = DateTime.now().setZone(clinic.timezone);
 
+  const todayISO = now.toISODate();
+  const tomorrowISO = now.plus({ days: 1 }).toISODate();
+  const labelSlot = (startAt: string, label: string) => {
+    const iso = DateTime.fromISO(startAt).setZone(clinic.timezone).toISODate();
+    if (iso === todayISO) return `Today (${label})`;
+    if (iso === tomorrowISO) return `Tomorrow (${label})`;
+    return label;
+  };
+
   await audit(null, { action: "CALL_STARTED", entity: "call", entityId: call.id, clinicId, meta: { direction: b.direction, purpose } }, AGENT);
 
   res.json({
@@ -128,11 +137,11 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
       spanish: clinic.spanishEnabled && f.spanish,
       // Phone line rules the agent must follow (AI + transcription disclosure, automated-call consent)
       collectInsurance: true,
-      nowLocal: now.toFormat("cccc, LLLL d, yyyy h:mm a"), todayISO: now.toISODate(),
+      nowLocal: now.toFormat("cccc, LLLL d, yyyy h:mm a"), todayISO,
     },
     services: services.map((s) => ({ id: s.id, name: s.name, durationMin: s.durationMin, description: s.description })),
     providers: providers.map((p) => ({ id: p.id, name: p.name, title: p.title })),
-    openSlots: openSlots.map((s) => ({ startAt: s.startAt, when: s.label, provider: s.providerName })),
+    openSlots: openSlots.map((s) => ({ startAt: s.startAt, when: labelSlot(s.startAt, s.label), provider: s.providerName })),
     // Inbound: caller ID can be spoofed, so the agent only learns whether the number is known.
     // Details come from find_my_appointments after the caller gives their first name.
     // Outbound: we dialed a number on file; the agent confirms it is talking to this person first.
@@ -201,12 +210,19 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       if (a.date && a.partOfDay && a.partOfDay !== "any") {
         slots = slots.filter((s) => {
           const h = DateTime.fromISO(s.startAt).setZone(tz).hour;
-          return a.partOfDay === "morning" ? h < 12 : a.partOfDay === "afternoon" ? h >= 12 && h < 17 : h >= 17;
+          return a.partOfDay === "morning" ? h < 12 : a.partOfDay === "afternoon" ? h >= 12 && h < 17 : h >= 16;
         });
       }
       // Offer a short list — easier to say on the phone
       const pick = slots.length > 6 ? slots.filter((_, i) => i % Math.ceil(slots.length / 6) === 0).slice(0, 6) : slots;
-      return res.json({ slots: pick.map((s) => ({ startAt: s.startAt, when: s.label, provider: s.providerName })), message: pick.length ? undefined : "No openings for that request." });
+      const nowTz = DateTime.now().setZone(tz);
+      const todayIso = nowTz.toISODate();
+      const tomorrowIso = nowTz.plus({ days: 1 }).toISODate();
+      const tagDay = (startAt: string, label: string) => {
+        const iso = DateTime.fromISO(startAt).setZone(tz).toISODate();
+        return iso === todayIso ? `Today (${label})` : iso === tomorrowIso ? `Tomorrow (${label})` : label;
+      };
+      return res.json({ slots: pick.map((s) => ({ startAt: s.startAt, when: tagDay(s.startAt, s.label), provider: s.providerName })), message: pick.length ? undefined : "No openings for that request." });
     }
 
     case "book_appointment": {

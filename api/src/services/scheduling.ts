@@ -123,9 +123,9 @@ export async function getAvailability(opts: {
       if (relevantBooked.length >= cs.capacity) continue;
 
       const freeProvider = providers.length
-        ? providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt)))
+        ? providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt))) ??
+          providers[relevantBooked.length % providers.length]
         : null;
-      if (providers.length && !freeProvider) continue;
       slots.push({
         startAt: start.toISOString(),
         endAt: end.toISOString(),
@@ -231,7 +231,7 @@ export async function findNextSlots(opts: {
   const earliest = DateTime.now().plus({ minutes: 30 });
   const pod = opts.partOfDay ?? "any";
   const matchesPod = (hour: number) =>
-    pod === "any" || (pod === "morning" && hour < 12) || (pod === "afternoon" && hour >= 12 && hour < 17) || (pod === "evening" && hour >= 17);
+    pod === "any" || (pod === "morning" && hour < 12) || (pod === "afternoon" && hour >= 12 && hour < 17) || (pod === "evening" && hour >= 16);
 
   const perDaySlots: Slot[][] = [];
   for (const iso of dateList) {
@@ -252,9 +252,9 @@ export async function findNextSlots(opts: {
           : booked.filter((a) => overlaps(start, end, a.startAt, a.endAt));
         if (rel.length >= cs.capacity) continue;
         const freeProvider = providers.length
-          ? providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt)))
+          ? providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt))) ??
+            providers[rel.length % providers.length]
           : null;
-        if (providers.length && !freeProvider) continue;
         dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: freeProvider?.id ?? null, providerName: freeProvider?.name ?? null });
       }
     } else {
