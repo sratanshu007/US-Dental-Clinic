@@ -38,7 +38,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
       return;
     }
     setUser(u);
-    if (u.role === "SUPER_ADMIN" && !session.clinicId && path !== "/admin") {
+    if (u.role === "SUPER_ADMIN" && !session.clinicId && path !== "/admin" && !path.startsWith("/settings/security") && path !== "/settings") {
       router.replace("/admin");
       return;
     }
