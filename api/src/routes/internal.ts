@@ -179,10 +179,10 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
       ? b.direction === "INBOUND"
         ? { known: true, isNew: patient.isNew, smsConsent: patient.smsConsent, hasDob: !!patient.dobHash }
         : {
-            known: true, isNew: patient.isNew, smsConsent: patient.smsConsent, firstName: patient.firstName, hasDob: !!patient.dobHash,
-            // Recall calls: roughly how long since the last visit ("about 7 months"), never the reason for it
-            monthsSinceVisit: purpose === "RECALL" && patient.lastVisitAt ? Math.max(1, Math.round((Date.now() - patient.lastVisitAt.getTime()) / (30.4 * 86400_000))) : undefined,
-          }
+          known: true, isNew: patient.isNew, smsConsent: patient.smsConsent, firstName: patient.firstName, hasDob: !!patient.dobHash,
+          // Recall calls: roughly how long since the last visit ("about 7 months"), never the reason for it
+          monthsSinceVisit: purpose === "RECALL" && patient.lastVisitAt ? Math.max(1, Math.round((Date.now() - patient.lastVisitAt.getTime()) / (30.4 * 86400_000))) : undefined,
+        }
       : null,
     missedAppointment,
     features: f,
