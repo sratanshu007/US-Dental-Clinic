@@ -45,7 +45,7 @@ export const config = {
     wsUrl: env("DEEPGRAM_WS_URL", "wss://api.deepgram.com/v1/listen"),
     apiUrl: env("DEEPGRAM_API_URL", "https://api.deepgram.com/v1"),
     sttModel: env("DEEPGRAM_STT_MODEL", "nova-3"),
-    voice: env("DEEPGRAM_VOICE", "flux-sienna-en"),
+    voice: env("DEEPGRAM_VOICE", "aura-2-thalia-en"),
     // Pro plan Spanish clinics: an Aura-2 voice that switches between English and Spanish in one reply
     // (Deepgram's code-switching voices: aquila, carina, diana, javier, selena)
     spanishVoice: env("SPANISH_VOICE", "aura-2-selena-es"),

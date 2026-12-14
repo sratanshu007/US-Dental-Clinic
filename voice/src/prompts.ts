@@ -109,7 +109,7 @@ ${providers}
 function nowBlock(s: Session): string {
   let out = `\nRight now: ${s.clinic.nowLocal} at the clinic (today is ${s.clinic.todayISO}). Use this for "tomorrow", "next Monday" and so on.`;
   if (s.openSlots?.length) {
-    out += `\nSoonest open slots (offer 2-3 directly when they fit; use exact startAt when booking):\n` +
+    out += `\nSoonest open slots (when offering today's slots, say "today at ..."; offer 2-3 directly when they fit, or call check_availability for a specific date/time):\n` +
       s.openSlots.map((x) => `- ${x.when}${x.provider ? ` (${x.provider})` : ""} | startAt=${x.startAt}`).join("\n");
   }
   return out;

@@ -230,15 +230,56 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
   switch (name) {
     case "check_availability": {
       const a = z.object({
-        date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        date: z.string().max(60).optional(),
         partOfDay: z.enum(["morning", "afternoon", "evening", "any"]).optional(),
         serviceId: z.string().optional(),
         providerId: z.string().optional(),
       }).parse(args);
-      let slots = a.date
-        ? await getAvailability({ clinicId: clinic.id, date: a.date, serviceId: a.serviceId, providerId: a.providerId })
-        : await findNextSlots({ clinicId: clinic.id, serviceId: a.serviceId, providerId: a.providerId, partOfDay: a.partOfDay, limit: 4 });
-      if (a.date && a.partOfDay && a.partOfDay !== "any") {
+
+      // Resolve relative/human dates ("today", "tomorrow", "12/14/2026", "December 14") into YYYY-MM-DD in clinic tz
+      let resolvedDate: string | undefined;
+      if (a.date) {
+        const raw = a.date.trim();
+        const low = raw.toLowerCase();
+        const nowLocal = DateTime.now().setZone(tz);
+        if (low === "today") resolvedDate = nowLocal.toISODate()!;
+        else if (low === "tomorrow") resolvedDate = nowLocal.plus({ days: 1 }).toISODate()!;
+        else if (/^\d{4}-\d{2}-\d{2}/.test(raw)) resolvedDate = raw.slice(0, 10);
+        else {
+          const parsed =
+            DateTime.fromFormat(raw, "M/d/yyyy", { zone: tz }).isValid ? DateTime.fromFormat(raw, "M/d/yyyy", { zone: tz }) :
+            DateTime.fromFormat(raw, "MM/dd/yyyy", { zone: tz }).isValid ? DateTime.fromFormat(raw, "MM/dd/yyyy", { zone: tz }) :
+            DateTime.fromFormat(raw, "LLLL d, yyyy", { zone: tz }).isValid ? DateTime.fromFormat(raw, "LLLL d, yyyy", { zone: tz }) :
+            DateTime.fromFormat(raw, "MMMM d", { zone: tz }).isValid ? DateTime.fromFormat(raw, "MMMM d", { zone: tz }).set({ year: nowLocal.year }) :
+            DateTime.fromISO(raw, { zone: tz });
+          if (parsed.isValid) resolvedDate = parsed.toISODate()!;
+        }
+      }
+
+      // Resolve serviceId / providerId even if the LLM passed a name instead of an ID
+      let resolvedServiceId = a.serviceId;
+      if (resolvedServiceId) {
+        const svcs = await db.query.services.findMany({ where: and(eq(schema.services.clinicId, clinic.id), eq(schema.services.active, true)) });
+        const byId = svcs.find((s) => s.id === resolvedServiceId);
+        if (!byId) {
+          const byName = svcs.find((s) => s.name.toLowerCase().includes(resolvedServiceId!.toLowerCase()));
+          resolvedServiceId = byName?.id;
+        }
+      }
+      let resolvedProviderId = a.providerId;
+      if (resolvedProviderId) {
+        const provs = await db.query.providers.findMany({ where: and(eq(schema.providers.clinicId, clinic.id), eq(schema.providers.active, true)) });
+        const byId = provs.find((p) => p.id === resolvedProviderId);
+        if (!byId) {
+          const byName = provs.find((p) => p.name.toLowerCase().includes(resolvedProviderId!.toLowerCase()));
+          resolvedProviderId = byName?.id;
+        }
+      }
+
+      let slots = resolvedDate
+        ? await getAvailability({ clinicId: clinic.id, date: resolvedDate, serviceId: resolvedServiceId, providerId: resolvedProviderId })
+        : await findNextSlots({ clinicId: clinic.id, serviceId: resolvedServiceId, providerId: resolvedProviderId, partOfDay: a.partOfDay, limit: 6 });
+      if (resolvedDate && a.partOfDay && a.partOfDay !== "any") {
         slots = slots.filter((s) => {
           const h = DateTime.fromISO(s.startAt).setZone(tz).hour;
           return a.partOfDay === "morning" ? h < 12 : a.partOfDay === "afternoon" ? h >= 12 && h < 17 : h >= 17;
