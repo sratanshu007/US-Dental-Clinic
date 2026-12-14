@@ -1,0 +1,106 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+process.env.INTERNAL_API_KEY ??= "x";
+process.env.OPENAI_MODEL ??= "m";
+
+test("sentence splitter speaks complete sentences only", async () => {
+  const { SentenceSplitter } = await import("../src/llm");
+  const s = new SentenceSplitter();
+  assert.deepEqual(s.push("Hi there, this is Dr. Lopez's office. I have 2"), ["Hi there, this is Dr. Lopez's office."]);
+  assert.deepEqual(s.push(".30 PM open. Does that work? "), ["I have 2.30 PM open.", "Does that work?"]);
+  assert.equal(s.flush(), null);
+});
+
+test("every greeting says who's calling, that it's recorded for monitoring, and that it's an AI", async () => {
+  const { withDisclosure, disclosure, openingLine } = await import("../src/prompts");
+  const d = disclosure("Smile Dental");
+  assert.match(d, /This call is from Smile Dental/);
+  assert.match(d, /recording this call for monitoring purposes/);
+  assert.equal(withDisclosure("Thank you for calling Smile Dental. How can I help you today?", "Smile Dental"), `Thank you for calling Smile Dental. ${d} How can I help you today?`);
+  const own = "Hi, Smile Dental, this is the AI assistant and calls are recorded. How can I help?";
+  assert.equal(withDisclosure(own, "Smile Dental"), own);
+  const out = openingLine({ purpose: "NO_SHOW_REBOOK", clinic: { name: "Smile Dental" }, patient: { firstName: "Ana" } } as any);
+  assert.match(out, /^Hi, this call is from Smile Dental, and we're recording this call for monitoring purposes\./);
+  assert.match(out, /Am I speaking with Ana\?$/);
+});
+
+test("tools per call type", async () => {
+  const { toolsFor } = await import("../src/tools");
+  const names = (p: string, t: boolean) => toolsFor(p, t).map((x) => x.function.name);
+  assert.ok(names("RECEPTION", true).includes("transfer_to_staff"));
+  assert.ok(!names("RECEPTION", false).includes("transfer_to_staff"));
+  assert.ok(names("RECEPTION", false).includes("verify_caller"));
+  assert.ok(names("FEEDBACK", false).includes("save_feedback"));
+  assert.ok(!names("NO_SHOW_REBOOK", false).includes("cancel_appointment"));
+});
+
+test("hours text", async () => {
+  const { hoursText } = await import("../src/prompts");
+  const t = hoursText({ mon: [["08:00", "12:30"], ["13:30", "17:00"]] });
+  assert.match(t, /Monday: 8 AM to 12:30 PM, 1:30 PM to 5 PM/);
+  assert.match(t, /Sunday: closed/);
+});
+
+test("recorder mixes both sides into a playable WAV and drops unplayed AI audio on barge-in", async () => {
+  const { Recorder } = await import("../src/recorder");
+  const r = new Recorder(60);
+  r.addCaller(Buffer.alloc(8000, 0xff)); // 1 s of caller silence
+  r.addAi(Buffer.alloc(16000, 0x00)); // 2 s of loud AI audio queued at once
+  r.clear(); // caller barged in right away: the queued AI audio was never heard
+  const wav = r.toWav();
+  assert.equal(wav.toString("ascii", 0, 4), "RIFF");
+  assert.equal(wav.toString("ascii", 8, 12), "WAVE");
+  assert.equal(wav.readUInt16LE(20), 1, "PCM");
+  assert.equal(wav.readUInt32LE(24), 8000);
+  assert.ok(r.seconds >= 0.99 && r.seconds < 1.5, `about 1 s long, got ${r.seconds}`);
+});
+
+test("reception prompt: insurance list, clinic rules, listen-first, honest about texts; demo mode", async () => {
+  const { buildPrompt } = await import("../src/prompts");
+  const s: any = {
+    callId: "c1", purpose: "RECEPTION", patient: null, services: [], providers: [],
+    clinic: { name: "Demo Family Dental", businessHours: {}, insuranceAccepted: "Delta Dental PPO", clinicRules: "No implants on Fridays", nowLocal: "Monday", todayISO: "2026-12-07" },
+  };
+  const p = buildPrompt(s);
+  assert.match(p, /Delta Dental PPO/);
+  assert.match(p, /No implants on Fridays/);
+  assert.match(p, /Listen first/);
+  assert.match(p, /confirmationText: true/);
+  process.env.DEMO_MODE = "1";
+  try {
+    const d = buildPrompt(s);
+    assert.match(d, /follow-up calls/);
+    assert.match(d, /Shall I book it\?/);
+  } finally {
+    delete process.env.DEMO_MODE;
+  }
+});
+
+test("v6: Spanish clinics get the Spanish block + bilingual greeting; English clinics don't", async () => {
+  const { buildPrompt, openingLine } = await import("../src/prompts");
+  const { config } = await import("../src/config");
+  const s: any = {
+    callId: "c2", purpose: "RECEPTION", patient: null, services: [], providers: [],
+    clinic: { name: "Demo Family Dental", businessHours: {}, nowLocal: "Monday", todayISO: "2026-12-07", spanish: true },
+  };
+  assert.match(buildPrompt(s), /Latin American Spanish/);
+  assert.match(openingLine(s), /Para español/);
+  assert.match(openingLine(s), /AI assistant/, "disclosure still in English first");
+  s.clinic.spanish = false;
+  assert.doesNotMatch(buildPrompt(s), /Latin American Spanish/);
+  assert.doesNotMatch(openingLine(s), /español/);
+  assert.match(config.deepgram.spanishVoice, /^aura-2-\w+-es$/, "a code-switching Aura-2 Spanish voice");
+});
+
+test("v6: recall calls use the recall prompt, confirm identity first and mention the last visit", async () => {
+  const { buildPrompt, openingLine } = await import("../src/prompts");
+  const s: any = {
+    callId: "c3", purpose: "RECALL", patient: { firstName: "Ana", monthsSinceVisit: 9 }, services: [], providers: [],
+    clinic: { name: "Demo Family Dental", businessHours: {}, nowLocal: "Monday", todayISO: "2026-12-07" },
+  };
+  const p = buildPrompt(s);
+  assert.match(p, /due for a checkup/);
+  assert.match(p, /9 months/);
+  assert.match(p, /opt_out_calls/);
+  assert.match(openingLine(s), /Am I speaking with Ana\?/);
+});

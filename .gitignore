@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.next/
+.expo/
+*.env
+.env
+.env.local
+!.env.example
+__pycache__/
+.venv/
+web/out/
+mobile/ios/
+mobile/android/
+api/data/
+*.zip
+.DS_Store
