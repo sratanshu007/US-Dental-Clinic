@@ -1,5 +1,6 @@
 // OpenAI-compatible chat completions (OpenAI, xAI Grok, Azure OpenAI via base URL), streaming with tool calls.
 import { config } from "./config";
+import { log } from "./log";
 import type { ToolDef } from "./tools";
 
 export type Message =
@@ -21,7 +22,11 @@ export async function* chatStream(messages: Message[], tools: ToolDef[], signal:
     }),
     signal,
   });
-  if (!r.ok || !r.body) throw new Error(`LLM request failed (${r.status})`);
+  if (!r.ok || !r.body) {
+    const errBody = await r.text().catch(() => "");
+    log.error("llm error", { status: r.status, body: errBody.slice(0, 400) });
+    throw new Error(`LLM request failed (${r.status})`);
+  }
   const reader = r.body.getReader();
   const dec = new TextDecoder();
   let buf = "";

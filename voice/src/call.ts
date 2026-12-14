@@ -285,6 +285,12 @@ export class CallSession {
       .catch((e) => {
         if (ctrl.signal.aborted || this.finished) return;
         log.error("response failed", { err: (e as Error).message, callId: this.session.callId });
+        // Roll back any trailing assistant tool_calls without matching tool replies so future turns don't 400
+        while (this.messages.length) {
+          const last = this.messages[this.messages.length - 1];
+          if (last.role === "assistant" && last.tool_calls?.length) this.messages.pop();
+          else break;
+        }
         this.q.responseFailures++;
         // Never leave the caller in silence: say a short line and let them repeat.
         this.messages.push({ role: "assistant", content: TROUBLE });
@@ -328,7 +334,7 @@ export class CallSession {
       await this.ttsChain; // after anything already queued
       if (signal.aborted) return;
       this.playAudio(audio);
-      this.messages.push({ role: "assistant", content: text });
+      // Do NOT push filler into this.messages here: tool_calls must be followed immediately by role:"tool" messages.
     } catch { /* not worth failing the turn */ }
   }
 
