@@ -189,7 +189,12 @@ export class CallSession {
     this.bytesQueued += chunk.length;
     this.recorder.addAi(chunk);
     this.speaking = true;
-    this.sendPlivo({ event: "playAudio", media: { contentType: "audio/x-mulaw", sampleRate: 8000, payload: chunk.toString("base64") } });
+    // Send Plivo-friendly frame-aligned chunks (max 640 bytes = 80ms at 8kHz mulaw) so large cached greetings never clip/crack
+    const MAX_FRAME = 640;
+    for (let off = 0; off < chunk.length; off += MAX_FRAME) {
+      const part = chunk.subarray(off, Math.min(off + MAX_FRAME, chunk.length));
+      this.sendPlivo({ event: "playAudio", media: { contentType: "audio/x-mulaw", sampleRate: 8000, payload: part.toString("base64") } });
+    }
   }
 
   private clearAudio() {
