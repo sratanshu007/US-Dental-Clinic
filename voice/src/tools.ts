@@ -32,7 +32,7 @@ export const TOOLS = {
   verify_caller: def("verify_caller",
     "Identity check. Required before you share, confirm, change or cancel any existing appointment. Pass the first name, and the date of birth (YYYY-MM-DD) or last name if the tool asks for it.",
     { firstName: str(), lastName: str(), dateOfBirth: str("YYYY-MM-DD") }, ["firstName"]),
-  find_my_appointments: def("find_my_appointments", "List the verified caller's upcoming appointments. Only works after verify_caller returned verified true."),
+  find_my_appointments: def("find_my_appointments", "List the verified caller's upcoming appointments and their most recent past visit (lastVisit, including doctor/providerId for follow-ups). Only works after verify_caller returned verified true."),
   save_date_of_birth: def("save_date_of_birth", "After verify_caller returned askDobForRecords true, ask for their date of birth and save it here.",
     { dateOfBirth: str("YYYY-MM-DD") }, ["dateOfBirth"]),
   opt_out_calls: def("opt_out_calls", "The person asked not to be called again (e.g. 'stop calling me', 'take me off your list'). Call this, confirm, and end politely."),

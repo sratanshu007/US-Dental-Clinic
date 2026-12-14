@@ -2,7 +2,7 @@
 // Every tool call is tied to a call record, and the AI can only touch appointments that
 // belong to the patient on that call (matched by phone number) — never anyone else's.
 import express, { Router } from "express";
-import { and, asc, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { DateTime } from "luxon";
 import { z } from "zod";
 import { db, schema } from "../db";
@@ -46,6 +46,31 @@ async function upcomingFor(clinicId: string, patientId: string, tz: string) {
     appointmentId: a.id, when: speakable(a.startAt, tz), startAt: a.startAt.toISOString(), status: a.status,
     service: a.service?.name ?? null, provider: a.provider?.name ?? null,
   }));
+}
+
+async function lastVisitFor(clinicId: string, patientId: string, tz: string) {
+  const now = new Date();
+  const cutoff = new Date(now.getTime() - 30 * 86400_000);
+  const a = await db.query.appointments.findFirst({
+    where: and(
+      eq(schema.appointments.clinicId, clinicId),
+      eq(schema.appointments.patientId, patientId),
+      lt(schema.appointments.startAt, now),
+      gte(schema.appointments.startAt, cutoff),
+      inArray(schema.appointments.status, ["SHOWED", "NO_SHOW", "BOOKED", "CONFIRMED"]),
+    ),
+    with: { service: true, provider: true },
+    orderBy: desc(schema.appointments.startAt),
+  });
+  if (!a) return null;
+  return {
+    appointmentId: a.id,
+    when: speakable(a.startAt, tz),
+    status: a.status,
+    service: a.service?.name ?? null,
+    provider: a.provider?.name ?? null,
+    providerId: a.providerId ?? null,
+  };
 }
 
 /** Called when a call connects. Returns everything the agent needs to build its prompt. */
@@ -338,7 +363,11 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
     case "find_my_appointments": {
       if (!phone) return res.json({ appointments: [], message: "Caller ID unavailable. Offer to have the front desk call back." });
       if (!call.verifiedPatientId) return res.json({ appointments: [], message: "Verify the caller first with verify_caller. Do not share any details yet." });
-      return res.json({ appointments: await upcomingFor(clinic.id, call.verifiedPatientId, tz) });
+      const [appointments, lastVisit] = await Promise.all([
+        upcomingFor(clinic.id, call.verifiedPatientId, tz),
+        lastVisitFor(clinic.id, call.verifiedPatientId, tz),
+      ]);
+      return res.json({ appointments, lastVisit });
     }
 
     case "save_date_of_birth": {
