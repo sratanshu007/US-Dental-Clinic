@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { addDays, fmtDateTime, fmtPhone, patientName, todayISO } from "@/lib/api";
 import FilterBar, { useFilters } from "@/components/FilterBar";
@@ -16,10 +17,23 @@ export default function Calls() {
   if (when === "today") q.set("from", todayISO());
   if (when === "7d") q.set("from", addDays(todayISO(), -6));
   if (when === "30d") q.set("from", addDays(todayISO(), -29));
-  const { data, error, loading } = useApi<any[]>(`/api/calls${q.toString() ? `?${q}` : ""}`);
+  const { data, error, loading, reload } = useApi<any[]>(`/api/calls${q.toString() ? `?${q}` : ""}`);
+
+  useEffect(() => {
+    const t = setInterval(() => reload(), 5000);
+    return () => clearInterval(t);
+  }, [reload]);
+
+  const liveCount = (data ?? []).filter((c) => !c.endedAt).length;
+
   return (
     <>
-      <div className="page-head"><div><h1>Calls</h1><div className="muted">Every call the AI answered or made, with summary and transcript.</div></div></div>
+      <div className="page-head">
+        <div>
+          <h1>Calls {liveCount > 0 && <span className="badge SHOWED" style={{ marginLeft: 8, verticalAlign: "middle" }}>● {liveCount} live</span>}</h1>
+          <div className="muted">Live calls and call history. Auto-updates every 5s.</div>
+        </div>
+      </div>
       <ErrorBox error={error} />
       <div className="card" style={{ padding: 0 }}>
         <FilterBar
@@ -42,8 +56,8 @@ export default function Calls() {
                   <td><Badge value={c.direction} label={c.direction === "INBOUND" ? "incoming" : "outbound"} /></td>
                   <td>{c.patient ? patientName(c.patient) : fmtPhone(c.direction === "INBOUND" ? c.fromNumber : c.toNumber)}</td>
                   <td>{PURPOSE[c.purpose]}</td>
-                  <td>{c.outcome ? <span className="badge">{c.outcome.toLowerCase()}</span> : "—"}{c.needsReview && <span className="badge warn" title="Slow reply or failed lookup on this call" style={{ marginLeft: 6 }}>review</span>}</td>
-                  <td className="muted">{c.durationSec ? `${Math.floor(c.durationSec / 60)}:${String(c.durationSec % 60).padStart(2, "0")}` : "—"}</td>
+                  <td>{!c.endedAt ? <span className="badge SHOWED">● Live</span> : c.outcome ? <span className="badge">{c.outcome.toLowerCase()}</span> : "—"}{c.needsReview && <span className="badge warn" title="Slow reply or failed lookup on this call" style={{ marginLeft: 6 }}>review</span>}</td>
+                  <td className="muted">{!c.endedAt ? "In progress" : c.durationSec ? `${Math.floor(c.durationSec / 60)}:${String(c.durationSec % 60).padStart(2, "0")}` : "—"}</td>
                 </tr>
               ))}
             </tbody>

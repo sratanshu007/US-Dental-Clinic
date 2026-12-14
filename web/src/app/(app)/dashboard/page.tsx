@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { fmtDateTime, patientName, session } from "@/lib/api";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Badge, ErrorBox, Loading, useApi } from "@/components/ui";
 import FilterBar from "@/components/FilterBar";
 
@@ -11,8 +11,12 @@ const money = (n: number) => "$" + Number(n || 0).toLocaleString("en-US");
 
 export default function Dashboard() {
   const router = useRouter();
-  const { data, error, loading } = useApi<any>("/api/dashboard");
+  const { data, error, loading, reload } = useApi<any>("/api/dashboard");
   const [prov, setProv] = useState("");
+  useEffect(() => {
+    const t = setInterval(() => reload(), 10000);
+    return () => clearInterval(t);
+  }, [reload]);
   if (loading && !data) return <Loading />;
   if (!data) return <ErrorBox error={error} />;
   const { today, last7, clinic, openLeads, crm, plan } = data;
