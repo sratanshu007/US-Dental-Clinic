@@ -268,13 +268,18 @@ export async function findNextSlots(opts: {
   const matchesPod = (hour: number) =>
     pod === "any" || (pod === "morning" && hour < 12) || (pod === "afternoon" && hour >= 12 && hour < 17) || (pod === "evening" && hour >= 16);
 
+  const hasManaged = allManagedSlots.length > 0 || !!(await db.query.clinicSlots.findFirst({
+    where: eq(schema.clinicSlots.clinicId, clinic.id),
+    columns: { id: true },
+  }));
+
   const perDaySlots: Slot[][] = [];
   for (const iso of dateList) {
     const windows = openWindows(clinic.businessHours, iso, tz);
-    if (!windows.length) continue;
     const dayManaged = slotsByDate.get(iso) ?? [];
+    if (!hasManaged && !windows.length) continue;
     const dayFree: Slot[] = [];
-    if (dayManaged.length > 0) {
+    if (hasManaged) {
       dayManaged.sort((a, b) => a.time.localeCompare(b.time));
       for (const cs of dayManaged) {
         if (!cs.isOpen || cs.capacity <= 0) continue;
@@ -293,7 +298,7 @@ export async function findNextSlots(opts: {
           : null;
         dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: freeProvider?.id ?? null, providerName: freeProvider?.name ?? null });
       }
-    } else {
+    } else if (!hasManaged) {
       for (const [wStart, wEnd] of windows) {
         for (let s = wStart; s.plus({ minutes: duration }) <= wEnd; s = s.plus({ minutes: clinic.slotMinutes })) {
           if (s < earliest || !matchesPod(s.hour)) continue;
@@ -304,7 +309,7 @@ export async function findNextSlots(opts: {
             if (!booked.some((a) => overlaps(start, end, a.startAt, a.endAt))) {
               dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: null, providerName: null });
             }
-          } else {
+          } else if (!hasManaged) {
             const free = providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt)));
             if (free) {
               dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: free.id, providerName: free.name });
