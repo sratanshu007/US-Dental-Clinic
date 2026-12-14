@@ -97,9 +97,16 @@ export default function Shell({ children }: { children: React.ReactNode }) {
           <span>{inClinic ? clinicName || "…" : "Deific admin"}</span>
         </div>
         {user.role === "SUPER_ADMIN" && (
-          <Link href="/admin" className={path === "/admin" ? "active" : ""} onClick={() => session.setClinic(null)}>
-            All clinics
-          </Link>
+          <>
+            <Link href="/admin" className={path === "/admin" ? "active" : ""} onClick={() => session.setClinic(null)}>
+              All clinics
+            </Link>
+            {!inClinic && (
+              <Link href="/settings/security" className={path.startsWith("/settings/security") ? "active" : ""}>
+                Security (2FA)
+              </Link>
+            )}
+          </>
         )}
         {inClinic && plan && (
           <div style={{ padding: "0 18px 10px", fontSize: 12, color: "#9fb4cc" }}>

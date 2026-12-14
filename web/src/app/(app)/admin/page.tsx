@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { api, fmtDate, fmtPhone, session } from "@/lib/api";
@@ -35,6 +36,11 @@ export default function Admin() {
         <div className="card stat"><div className="label">AI bookings this month</div><div className="value">{totals.bookings}</div></div>
       </div>
       <ErrorBox error={error} />
+      {error && /two-factor/i.test(error) && (
+        <div style={{ marginBottom: 12 }}>
+          <Link className="btn primary" href="/settings/security">Turn on 2FA now →</Link>
+        </div>
+      )}
       <div className="card" style={{ padding: 0 }}>
         {loading && !data ? <Loading /> : !data?.length ? <div className="empty">No clinics yet.</div> : (
           <table>
