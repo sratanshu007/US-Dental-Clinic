@@ -358,7 +358,16 @@ export class CallSession {
 
       this.messages.push({ role: "assistant", content: fullText || null, ...(calls.length ? { tool_calls: calls } : {}) });
       if (!calls.length) {
-        // Safety net: if the AI just said a closing goodbye after the caller finished, hang up even if the LLM omitted end_call
+        // Safety net 1: if the LLM said "let me check..." without calling check_availability, fetch slots now and continue the turn
+        const stalledChecking = round === 0 &&
+          /\b(let me check|one sec|just a moment|still checking|checking (our|for|the) (availability|available|schedule|slots|openings))\b/i.test(fullText) &&
+          !/\b\d{1,2}(:\d{2})?\s?(am|pm)\b/i.test(fullText);
+        if (stalledChecking && this.session.purpose !== "FEEDBACK") {
+          const r = await api.tool("check_availability", this.session.callId, {});
+          this.messages.push({ role: "user", content: `[System: check_availability returned: ${JSON.stringify(r)}. Tell the caller 2-3 available times right now without saying "one sec" again.]` });
+          continue;
+        }
+        // Safety net 2: if the AI just said a closing goodbye after the caller finished, hang up even if the LLM omitted end_call
         const lastUser = [...this.messages].reverse().find((m) => m.role === "user");
         const userText = typeof lastUser?.content === "string" ? lastUser.content : "";
         const aiSaidBye = /\b(goodbye|bye|have a (great|good|wonderful) (day|evening|weekend)|take care)[.!]?\s*$/i.test(fullText.trim());

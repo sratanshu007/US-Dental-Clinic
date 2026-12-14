@@ -15,6 +15,7 @@ export interface Session {
   clinic: Record<string, any>;
   services: Array<Record<string, any>>;
   providers: Array<Record<string, any>>;
+  openSlots?: Array<{ startAt: string; when: string; provider: string | null }>;
   patient: Record<string, any> | null;
   missedAppointment?: Record<string, any> | null;
   features?: Record<string, boolean>;

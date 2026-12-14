@@ -102,9 +102,14 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     clinicId = clinic.id;
     const from = normalizeUsPhone(b.from);
     if (from) {
-      patient = (await db.query.patients.findFirst({
+      const candidates = await db.query.patients.findMany({
         where: and(eq(schema.patients.clinicId, clinicId), eq(schema.patients.phone, from)),
-      })) ?? null;
+      });
+      patient = candidates.length === 1 ? candidates[0] : (candidates[0] ?? null);
+      if (candidates.length > 1) {
+        // Multi-patient phone: don't tag the call with John Wick before Mike verifies or books
+        (req as any)._multiPatient = true;
+      }
     }
   } else {
     if (!b.taskId) throw badRequest("taskId required for outbound");
@@ -122,19 +127,31 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   }
 
   const clinic = await getClinic(clinicId);
+  const initialPatientId = (b.direction === "INBOUND" && (req as any)._multiPatient) ? null : (patient?.id ?? null);
   const [call] = await db.insert(schema.calls).values({
-    clinicId, patientId: patient?.id, appointmentId, taskId: b.taskId ?? null, plivoCallUuid: b.plivoCallUuid ?? null,
+    clinicId, patientId: initialPatientId, appointmentId, taskId: b.taskId ?? null, plivoCallUuid: b.plivoCallUuid ?? null,
     direction: b.direction, purpose, fromNumber: b.from, toNumber: b.to,
   }).returning();
   const f = features(clinic);
 
-  const services = await db.query.services.findMany({
-    where: and(eq(schema.services.clinicId, clinicId), eq(schema.services.active, true)),
-  });
-  const providers = await db.query.providers.findMany({
-    where: and(eq(schema.providers.clinicId, clinicId), eq(schema.providers.active, true)),
-  });
+  const [services, providers, openSlots] = await Promise.all([
+    db.query.services.findMany({
+      where: and(eq(schema.services.clinicId, clinicId), eq(schema.services.active, true)),
+    }),
+    db.query.providers.findMany({
+      where: and(eq(schema.providers.clinicId, clinicId), eq(schema.providers.active, true)),
+    }),
+    findNextSlots({ clinicId: clinic.id, limit: 6 }).catch(() => []),
+  ]);
   const now = DateTime.now().setZone(clinic.timezone);
+  const todayISO = now.toISODate();
+  const tomorrowISO = now.plus({ days: 1 }).toISODate();
+  const labelSlot = (startAt: string, label: string) => {
+    const iso = DateTime.fromISO(startAt).setZone(clinic.timezone).toISODate();
+    if (iso === todayISO) return `Today (${label})`;
+    if (iso === tomorrowISO) return `Tomorrow (${label})`;
+    return label;
+  };
 
   await audit(null, { action: "CALL_STARTED", entity: "call", entityId: call.id, clinicId, meta: { direction: b.direction, purpose } }, AGENT);
 
@@ -154,6 +171,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     },
     services: services.map((s) => ({ id: s.id, name: s.name, durationMin: s.durationMin, description: s.description })),
     providers: providers.map((p) => ({ id: p.id, name: p.name, title: p.title })),
+    openSlots: openSlots.map((s) => ({ startAt: s.startAt, when: labelSlot(s.startAt, s.label), provider: s.providerName })),
     // Inbound: caller ID can be spoofed, so the agent only learns whether the number is known.
     // Details come from find_my_appointments after the caller gives their first name.
     // Outbound: we dialed a number on file; the agent confirms it is talking to this person first.
