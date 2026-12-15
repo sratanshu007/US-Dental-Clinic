@@ -80,6 +80,7 @@ export class CallSession {
   // Call quality counters, sent with the call record so bad calls get flagged for review
   private q = { turns: 0, maxReplyMs: 0, slowReplies: 0, toolFailures: 0, responseFailures: 0, slowTools: 0 };
   private thinkTurn = 0;
+  private consecutiveLlmFailures = 0;
 
   constructor(private ws: WebSocket, private streamId: string, private callUuid: string, private info: CallInfo) {
     // Attach all listeners before connect() so an early socket error never crashes the process
@@ -359,6 +360,7 @@ export class CallSession {
       }, config.deepgram.thinkingAckMs);
     }
     const run = this.generate(ctrl.signal)
+      .then(() => { this.consecutiveLlmFailures = 0; })
       .catch((e) => {
         if (ctrl.signal.aborted || this.finished) return;
         log.error("response failed", { err: (e as Error).message, callId: this.session.callId });
@@ -369,6 +371,13 @@ export class CallSession {
           else break;
         }
         this.q.responseFailures++;
+        this.consecutiveLlmFailures++;
+        if (this.consecutiveLlmFailures >= 2 && this.session.clinic.transferNumber) {
+          const msg = "I'm sorry, I'm having trouble right now. Let me connect you with our front desk team.";
+          this.messages.push({ role: "assistant", content: msg });
+          this.speakFallback(msg, () => void this.transferAfterSpeech(String(this.session.clinic.transferNumber)));
+          return;
+        }
         // Never leave the caller in silence: say a short line and let them repeat.
         this.messages.push({ role: "assistant", content: TROUBLE });
         cachedAudio(TROUBLE, this.voice).then((a) => this.playAudio(a)).catch(() => {});
@@ -417,15 +426,18 @@ export class CallSession {
 
   private async generate(signal: AbortSignal): Promise<void> {
     const tools = toolsFor(this.session.purpose, !!this.session.clinic.transferNumber);
+    let retriedLength = false;
+    let nextMaxTokens: number | undefined;
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       const splitter = new SentenceSplitter();
       const spoken: string[] = [];
       let calls: ToolCall[] = [];
       let fullText = "";
+      let finishReason: string | undefined;
       try {
-        for await (const ev of chatStream(this.messages, tools, signal)) {
+        for await (const ev of chatStream(this.messages, tools, signal, nextMaxTokens)) {
           if (ev.type === "text") for (const s of splitter.push(ev.delta)) this.queueSpeech(s, signal, spoken);
-          else { calls = ev.toolCalls; fullText = ev.text; }
+          else { calls = ev.toolCalls; fullText = ev.text; finishReason = ev.finishReason; }
         }
       } catch (e) {
         if (signal.aborted) {
@@ -435,7 +447,13 @@ export class CallSession {
         }
         throw e;
       }
-      const tail = splitter.flush();
+      nextMaxTokens = undefined;
+      if (finishReason === "length" && calls.length && !retriedLength) {
+        retriedLength = true;
+        nextMaxTokens = config.llm.maxTokensTool;
+        continue;
+      }
+      const tail = finishReason === "length" && !calls.length ? null : splitter.flush();
       if (tail) this.queueSpeech(tail, signal, spoken);
       if (signal.aborted) return;
 
@@ -465,12 +483,20 @@ export class CallSession {
 
       let runAgain = false;
       this.toolRunning = true;
-      const results = await Promise.all(calls.map(async (c) => {
+      // Execute tool calls sequentially in order so dependent tools (e.g. verify_caller -> find_my_appointments) never race
+      const results: Array<{ role: "tool"; tool_call_id: string; content: string }> = [];
+      for (const c of calls) {
         const name = c.function.name as ToolName;
-        let args: Record<string, unknown> = {};
-        try { args = c.function.arguments ? JSON.parse(c.function.arguments) : {}; } catch { /* bad JSON from model */ }
+        let args: Record<string, unknown> | null = {};
+        if (c.function.arguments) {
+          try { args = JSON.parse(c.function.arguments); } catch { args = null; }
+        }
         let result: Record<string, unknown>;
-        if (API_TOOLS.has(name)) {
+        if (args === null || typeof args !== "object" || Array.isArray(args)) {
+          this.q.toolFailures++;
+          result = { ok: false, error: "Arguments were incomplete or invalid JSON, call again." };
+          runAgain = true;
+        } else if (API_TOOLS.has(name)) {
           const t0 = Date.now();
           result = await api.tool(name, this.session.callId, args);
           const ms = Date.now() - t0;
@@ -495,8 +521,8 @@ export class CallSession {
           result = { ok: false, error: `Unknown tool ${name}` };
           runAgain = true;
         }
-        return { role: "tool" as const, tool_call_id: c.id, content: JSON.stringify(result) };
-      }));
+        results.push({ role: "tool" as const, tool_call_id: c.id, content: JSON.stringify(result) });
+      }
       this.toolRunning = false;
       // Always record the results right after the tool call, or the next LLM request is invalid
       // (an assistant tool_call with no tool reply) and the AI loses track of the booking.

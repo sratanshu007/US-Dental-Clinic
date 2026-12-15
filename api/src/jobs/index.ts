@@ -1,9 +1,10 @@
 // Background jobs: reminders, auto no-show, outbound AI calls / SMS, daily report, data retention.
+import crypto from "node:crypto";
 import cron from "node-cron";
 import { and, asc, eq, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { DateTime } from "luxon";
 import { config } from "../config";
-import { db, schema } from "../db";
+import { db, pool, schema } from "../db";
 import { audit } from "../lib/audit";
 import { formatUsPhone } from "../lib/phone";
 import { isWithinLocalWindow, nextCallingTime, parseHHMM, speakable } from "../lib/time";
@@ -11,6 +12,7 @@ import { notifyClinic } from "../services/notify";
 import { dailySummary } from "../services/reports";
 import { setAppointmentStatus } from "../services/scheduling";
 import { sendSms } from "../services/sms";
+import { retryOrFail, transitionTask } from "../services/tasks";
 import { billingAllowsService, features } from "../services/plans";
 import { alert, scrub } from "../lib/alerts";
 import { billingJob } from "../services/billing";
@@ -22,35 +24,89 @@ const running = new Set<string>();
 async function once(name: string, fn: () => Promise<void>) {
   if (running.has(name)) return; // previous run still going
   running.add(name);
+  const client = await pool.connect().catch(() => null);
+  let locked = false;
   try {
+    if (client) {
+      const res = await client.query<{ ok: boolean }>("select pg_try_advisory_lock(hashtextextended($1, 0)) as ok", [`job:${name}`]);
+      locked = !!res.rows[0]?.ok;
+      if (!locked) return;
+    }
+    await db.insert(schema.jobRuns).values({ name, startedAt: new Date(), finishedAt: null, error: null })
+      .onConflictDoUpdate({ target: schema.jobRuns.name, set: { startedAt: new Date(), finishedAt: null, error: null } }).catch(() => {});
     await fn();
+    await db.update(schema.jobRuns).set({ finishedAt: new Date(), error: null }).where(eq(schema.jobRuns.name, name)).catch(() => {});
   } catch (e) {
     console.error(`[job:${name}]`, (e as Error).message);
+    await db.update(schema.jobRuns).set({ finishedAt: new Date(), error: scrub((e as Error).message) }).where(eq(schema.jobRuns.name, name)).catch(() => {});
     await alert(`job:${name}`, `Background job "${name}" failed: ${scrub((e as Error).message)}`);
   } finally {
+    if (client) {
+      if (locked) await client.query("select pg_advisory_unlock(hashtextextended($1, 0))", [`job:${name}`]).catch(() => {});
+      client.release();
+    }
     running.delete(name);
   }
 }
 
-/** SMS reminder N hours before the visit. */
+/** SMS reminder N hours before the visit (atomic outbox with FOR UPDATE SKIP LOCKED). */
 export async function sendReminders() {
   const clinics = await db.query.clinics.findMany({ where: and(eq(schema.clinics.active, true), eq(schema.clinics.smsEnabled, true)) });
+  const claimId = crypto.randomUUID();
   for (const clinic of clinics) {
-    const now = DateTime.now();
-    const due = await db.query.appointments.findMany({
-      where: and(
-        eq(schema.appointments.clinicId, clinic.id),
-        inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"]),
-        isNull(schema.appointments.reminderSentAt),
-        gte(schema.appointments.startAt, now.plus({ hours: 2 }).toJSDate()),
-        lte(schema.appointments.startAt, now.plus({ hours: clinic.reminderHoursBefore }).toJSDate()),
-      ),
-      with: { patient: true },
-    });
-    for (const a of due) {
-      // Mark first so a crash never double-texts
-      await db.update(schema.appointments).set({ reminderSentAt: new Date() }).where(eq(schema.appointments.id, a.id));
-      await sendSms(clinic, a.patient, await reminderText(clinic, a.patient, a), "REMINDER");
+    const claimed = await db.execute(sql`
+      UPDATE appointments a
+      SET reminder_claim_id = ${claimId}, reminder_claimed_at = now()
+      WHERE a.id IN (
+        SELECT id FROM appointments
+        WHERE clinic_id = ${clinic.id}
+          AND status IN ('BOOKED', 'CONFIRMED')
+          AND reminder_sent_at IS NULL
+          AND reminder_skipped_reason IS NULL
+          AND (reminder_claim_id IS NULL OR reminder_claimed_at < now() - interval '10 minutes')
+          AND (reminder_next_at IS NULL OR reminder_next_at <= now())
+          AND start_at > now() + interval '15 minutes'
+          AND start_at <= now() + make_interval(hours => ${clinic.reminderHoursBefore})
+        ORDER BY start_at
+        FOR UPDATE SKIP LOCKED
+        LIMIT 50
+      )
+      RETURNING *
+    `);
+    for (const row of claimed.rows as Array<Record<string, any>>) {
+      const appt = await db.query.appointments.findFirst({ where: eq(schema.appointments.id, row.id), with: { patient: true } });
+      if (!appt || !appt.patient) continue;
+      // D3: if booked recently inside reminder window and BOOKED confirmation SMS was already sent, skip duplicate
+      const createdRecently = Date.now() - appt.createdAt.getTime() < 2 * 3600_000;
+      if (createdRecently) {
+        const bookedSms = await db.query.smsMessages.findFirst({
+          where: and(
+            eq(schema.smsMessages.patientId, appt.patientId),
+            eq(schema.smsMessages.purpose, "BOOKED"),
+            gte(schema.smsMessages.createdAt, appt.createdAt),
+          ),
+        });
+        if (bookedSms && bookedSms.status !== "failed") {
+          await db.update(schema.appointments).set({ reminderSkippedReason: "booked_inside_window", reminderClaimId: null }).where(eq(schema.appointments.id, appt.id));
+          continue;
+        }
+      }
+      const r = await sendSms(clinic, appt.patient, await reminderText(clinic, appt.patient, appt), "REMINDER", { appointmentId: appt.id });
+      if (r.sent) {
+        await db.update(schema.appointments).set({ reminderSentAt: new Date(), reminderClaimId: null }).where(eq(schema.appointments.id, appt.id));
+      } else if (r.reason === "Patient opted out" || r.reason === "No SMS consent" || r.reason === "SMS disabled for clinic") {
+        await db.update(schema.appointments).set({ reminderSkippedReason: r.reason, reminderClaimId: null }).where(eq(schema.appointments.id, appt.id));
+      } else {
+        const attempts = (appt.reminderAttempts ?? 0) + 1;
+        const backoffs = [5, 15, 60];
+        if (attempts >= 3) {
+          await db.update(schema.appointments).set({ reminderAttempts: attempts, reminderSkippedReason: "max_attempts_failed", reminderClaimId: null }).where(eq(schema.appointments.id, appt.id));
+          await notifyClinic(clinic.id, "SYSTEM", "Reminder text failed", "A scheduled appointment reminder could not be delivered after 3 attempts.", `/appointments/${appt.id}`).catch(() => {});
+        } else {
+          const nextAt = new Date(Date.now() + (backoffs[attempts - 1] ?? 60) * 60_000);
+          await db.update(schema.appointments).set({ reminderAttempts: attempts, reminderNextAt: nextAt, reminderClaimId: null }).where(eq(schema.appointments.id, appt.id));
+        }
+      }
     }
   }
 }
@@ -82,9 +138,12 @@ export async function autoNoShow() {
 /** Run pending no-show rebooking and feedback tasks (AI call or SMS). */
 export async function dispatchOutbound() {
   // Recover tasks stuck "in progress" (voice agent crashed, no hangup callback)
-  await db.update(schema.outboundTasks)
-    .set({ status: "PENDING", lastError: "timed out", nextAttemptAt: new Date(Date.now() + 3600_000) })
-    .where(and(eq(schema.outboundTasks.status, "IN_PROGRESS"), lt(schema.outboundTasks.updatedAt, new Date(Date.now() - 30 * 60_000))));
+  const stuck = await db.query.outboundTasks.findMany({
+    where: and(eq(schema.outboundTasks.status, "IN_PROGRESS"), lt(schema.outboundTasks.updatedAt, new Date(Date.now() - 30 * 60_000))),
+  });
+  for (const st of stuck) {
+    await retryOrFail(st, "timed out", 3600_000);
+  }
 
   const due = await db.query.outboundTasks.findMany({
     where: and(eq(schema.outboundTasks.status, "PENDING"), lte(schema.outboundTasks.nextAttemptAt, new Date())),
@@ -94,6 +153,10 @@ export async function dispatchOutbound() {
 
   for (const task of due) {
     const { clinic, patient } = task;
+    if (task.attempts >= task.maxAttempts) {
+      await retryOrFail(task, task.lastError ?? "max attempts reached");
+      continue;
+    }
     const nowLocal = DateTime.now().setZone(clinic.timezone);
     if (!clinic.active) continue;
 
@@ -110,7 +173,7 @@ export async function dispatchOutbound() {
         where: and(eq(schema.appointments.patientId, patient.id), gte(schema.appointments.startAt, new Date()), inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"])),
       });
       if (future) {
-        await db.update(schema.outboundTasks).set({ status: "CANCELLED", lastError: "already rebooked" }).where(eq(schema.outboundTasks.id, task.id));
+        await transitionTask(task.id, ["PENDING"], "CANCELLED", { lastError: "already rebooked" });
         continue;
       }
     }
@@ -123,8 +186,7 @@ export async function dispatchOutbound() {
     if (!claimed) continue;
 
     if (task.channel === "SMS" && clinic.smsOnlyBooked) {
-      // Clinic setting: patients get texts only once an appointment is booked
-      await db.update(schema.outboundTasks).set({ status: "CANCELLED", lastError: "texts only for booked appointments" }).where(eq(schema.outboundTasks.id, task.id));
+      await transitionTask(task.id, ["IN_PROGRESS"], "CANCELLED", { lastError: "texts only for booked appointments" });
       continue;
     }
     if (task.channel === "SMS") {
@@ -134,25 +196,24 @@ export async function dispatchOutbound() {
           ? `${clinic.name}: it's time for your next checkup! Call ${formatUsPhone(clinic.aiPhoneNumber)} any time and our assistant will find you a time.`
           : `${clinic.name}: we missed you today. Call ${formatUsPhone(clinic.aiPhoneNumber)} any time to pick a new time.`;
       const r = await sendSms(clinic, patient, text, task.purpose === "FEEDBACK" ? "FEEDBACK_REQUEST" : task.purpose === "RECALL" ? "RECALL" : "NO_SHOW");
-      await db.update(schema.outboundTasks).set({ status: r.sent ? "DONE" : "FAILED", lastError: r.reason }).where(eq(schema.outboundTasks.id, task.id));
+      if (r.sent) await transitionTask(task.id, ["IN_PROGRESS"], "DONE");
+      else await retryOrFail(claimed, r.reason ?? "SMS failed");
       continue;
     }
 
     // CALL channel
-    // Automated (AI voice) calls need prior express consent under the TCPA and must honor opt-outs.
     if (!clinic.aiEnabled || !patient.callConsent || patient.callOptOut || !billingAllowsService(clinic)) {
-      // No consent to call: fall back to SMS if allowed, else give up
       if (patient.smsConsent && !patient.smsOptOut) {
         await db.update(schema.outboundTasks).set({ status: "PENDING", channel: "SMS", attempts: 0 }).where(eq(schema.outboundTasks.id, task.id));
       } else {
-        await db.update(schema.outboundTasks).set({ status: "CANCELLED", lastError: "no call/SMS consent" }).where(eq(schema.outboundTasks.id, task.id));
+        await transitionTask(task.id, ["IN_PROGRESS"], "CANCELLED", { lastError: "no call/SMS consent" });
       }
       continue;
     }
 
     if (config.dryRun) {
       console.log(`[outbound:dry-run] would call patient for ${task.purpose} (task ${task.id})`);
-      await db.update(schema.outboundTasks).set({ status: "DONE", lastError: "dry run" }).where(eq(schema.outboundTasks.id, task.id));
+      await transitionTask(task.id, ["IN_PROGRESS"], "DONE", { lastError: "dry run" });
       continue;
     }
     try {
@@ -160,12 +221,11 @@ export async function dispatchOutbound() {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Internal-Key": config.internalApiKey },
         body: JSON.stringify({ taskId: task.id, to: patient.phone, from: clinic.aiPhoneNumber }),
+        signal: AbortSignal.timeout(8_000),
       });
       if (!r.ok) throw new Error(`voice agent ${r.status}`);
     } catch (e) {
-      await db.update(schema.outboundTasks)
-        .set({ status: "PENDING", lastError: (e as Error).message, nextAttemptAt: new Date(Date.now() + 15 * 60_000) })
-        .where(eq(schema.outboundTasks.id, task.id));
+      await retryOrFail(claimed, (e as Error).message, 15 * 60_000);
     }
   }
 }

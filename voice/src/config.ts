@@ -34,9 +34,11 @@ export const config = {
     baseUrl: (env("OPENAI_BASE_URL") || LLM_BASES[llmProvider] || LLM_BASES.openai).replace(/\/$/, ""),
     model: llmModel,
     summaryModel: env("SUMMARY_MODEL", llmModel),
+    temperatureRaw: env("LLM_TEMPERATURE", "0.4"),
     temperature: Number(env("LLM_TEMPERATURE", "0.4")),
-    // Phone replies are short; a low cap also keeps the model fast
-    maxTokens: Number(env("LLM_MAX_TOKENS", "150")),
+    tokenParam: env("LLM_TOKEN_PARAM", llmProvider === "openai" ? "max_completion_tokens" : "max_tokens"),
+    maxTokens: Number(env("LLM_MAX_TOKENS", "300")),
+    maxTokensTool: Number(env("LLM_MAX_TOKENS_TOOL", "400")),
   },
 
   deepgram: {

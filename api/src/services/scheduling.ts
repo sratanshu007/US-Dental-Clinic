@@ -121,16 +121,12 @@ export async function getAvailability(opts: {
   const earliest = DateTime.now().plus({ minutes: 30 }); // don't offer slots starting in < 30 min
   const slots: Slot[] = [];
 
-  // Slot Management: if the clinic has created any slots in clinic_slots, ONLY offer & book open slots with remaining capacity.
-  const hasManagedSlots = await q.query.clinicSlots.findFirst({
-    where: eq(schema.clinicSlots.clinicId, clinic.id),
-    columns: { id: true },
+  // Slot Management: per-date — if the clinic has managed slots on THIS date, use them; otherwise fall back to business hours (S-5)
+  const daySlots = await q.query.clinicSlots.findMany({
+    where: and(eq(schema.clinicSlots.clinicId, clinic.id), eq(schema.clinicSlots.date, opts.date)),
   });
 
-  if (hasManagedSlots) {
-    const daySlots = await q.query.clinicSlots.findMany({
-      where: and(eq(schema.clinicSlots.clinicId, clinic.id), eq(schema.clinicSlots.date, opts.date)),
-    });
+  if (daySlots.length > 0) {
     daySlots.sort((a, b) => a.time.localeCompare(b.time));
     for (const cs of daySlots) {
       if (!cs.isOpen || cs.capacity <= 0) continue;
@@ -266,20 +262,15 @@ export async function findNextSlots(opts: {
   const earliest = DateTime.now().plus({ minutes: 30 });
   const pod = opts.partOfDay ?? "any";
   const matchesPod = (hour: number) =>
-    pod === "any" || (pod === "morning" && hour < 12) || (pod === "afternoon" && hour >= 12 && hour < 17) || (pod === "evening" && hour >= 16);
-
-  const hasManaged = allManagedSlots.length > 0 || !!(await db.query.clinicSlots.findFirst({
-    where: eq(schema.clinicSlots.clinicId, clinic.id),
-    columns: { id: true },
-  }));
+    pod === "any" || (pod === "morning" && hour < 12) || (pod === "afternoon" && hour >= 12 && hour < 17) || (pod === "evening" && hour >= 17);
 
   const perDaySlots: Slot[][] = [];
   for (const iso of dateList) {
     const windows = openWindows(clinic.businessHours, iso, tz);
     const dayManaged = slotsByDate.get(iso) ?? [];
-    if (!hasManaged && !windows.length) continue;
+    if (!dayManaged.length && !windows.length) continue;
     const dayFree: Slot[] = [];
-    if (hasManaged) {
+    if (dayManaged.length > 0) {
       dayManaged.sort((a, b) => a.time.localeCompare(b.time));
       for (const cs of dayManaged) {
         if (!cs.isOpen || cs.capacity <= 0) continue;
@@ -298,7 +289,7 @@ export async function findNextSlots(opts: {
           : null;
         dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: freeProvider?.id ?? null, providerName: freeProvider?.name ?? null });
       }
-    } else if (!hasManaged) {
+    } else {
       for (const [wStart, wEnd] of windows) {
         for (let s = wStart; s.plus({ minutes: duration }) <= wEnd; s = s.plus({ minutes: clinic.slotMinutes })) {
           if (s < earliest || !matchesPod(s.hour)) continue;
@@ -309,7 +300,7 @@ export async function findNextSlots(opts: {
             if (!booked.some((a) => overlaps(start, end, a.startAt, a.endAt))) {
               dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: null, providerName: null });
             }
-          } else if (!hasManaged) {
+          } else {
             const free = providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt)));
             if (free) {
               dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: free.id, providerName: free.name });
@@ -490,7 +481,7 @@ export async function bookAppointment(input: BookInput): Promise<BookResult> {
   const localDate = start.setZone(clinic.timezone).toISODate()!;
 
   const appt = await db.transaction(async (tx) => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${clinic.id}))`);
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${clinic.id}:${input.providerId ?? "any"}:${localDate}`}, 0))`);
     const free = await getAvailability({
       clinicId: clinic.id,
       date: localDate,
@@ -556,6 +547,20 @@ export async function bookAppointment(input: BookInput): Promise<BookResult> {
       }
     }
 
+    // S-7: reject overlapping active booking for the same patient
+    const samePatientActive = await tx.query.appointments.findMany({
+      where: and(
+        eq(schema.appointments.clinicId, clinic.id),
+        eq(schema.appointments.patientId, patient.id),
+        inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"]),
+      ),
+      columns: { id: true, startAt: true, endAt: true },
+    });
+    const dup = samePatientActive.find((a) =>
+      a.id !== input.rescheduledFromId && overlaps(new Date(slot.startAt), new Date(slot.endAt), a.startAt, a.endAt),
+    );
+    if (dup) throw new HttpError(409, "You already have an appointment at that time.");
+
     if (input.rescheduledFromId) {
       await tx
         .update(schema.appointments)
@@ -582,17 +587,24 @@ export async function bookAppointment(input: BookInput): Promise<BookResult> {
   });
 
   const when = speakable(appt.created.startAt, clinic.timezone);
+  // S-10: post-commit side effects must never fail the committed booking response
   if (input.source !== "STAFF") {
-    await notifyClinic(
-      clinic.id,
-      "NEW_BOOKING",
-      input.rescheduledFromId ? "Appointment rescheduled" : "New appointment booked",
-      `${input.rescheduledFromId ? "Rescheduled" : "Booked"} by AI for ${when}. Open the app for details.`,
-      `/appointments/${appt.created.id}`,
-    );
+    try {
+      await notifyClinic(
+        clinic.id,
+        "NEW_BOOKING",
+        input.rescheduledFromId ? "Appointment rescheduled" : "New appointment booked",
+        `${input.rescheduledFromId ? "Rescheduled" : "Booked"} by AI for ${when}. Open the app for details.`,
+        `/appointments/${appt.created.id}`,
+      );
+    } catch (e) { console.error("[post-commit notify]", (e as Error).message); }
   }
-  await sendSms(clinic, appt.patient, await bookedText(clinic, appt.patient, appt.created), "BOOKED");
-  queuePmsPush(clinic, appt.created.id, input.rescheduledFromId);
+  try {
+    await sendSms(clinic, appt.patient, await bookedText(clinic, appt.patient, appt.created), "BOOKED");
+  } catch (e) { console.error("[post-commit sms]", (e as Error).message); }
+  try {
+    queuePmsPush(clinic, appt.created.id, input.rescheduledFromId);
+  } catch (e) { console.error("[post-commit pms]", (e as Error).message); }
   return { appointment: appt.created, patientId: appt.patient.id, patientCreated: appt.patientCreated };
 }
 
@@ -621,7 +633,8 @@ export async function setAppointmentStatus(
     .where(eq(schema.appointments.id, appointmentId))
     .returning();
 
-  await cancelOpenTasks(appointmentId);
+  // S-11: only cancel pending outbound tasks when an appointment is cancelled
+  if (status === "CANCELLED") await cancelOpenTasks(appointmentId);
   if (status === "CANCELLED") {
     queuePmsPush(clinic, appointmentId);
     const apptDate = DateTime.fromJSDate(appt.startAt, { zone: clinic.timezone }).toISODate();

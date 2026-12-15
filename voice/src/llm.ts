@@ -10,17 +10,40 @@ export type Message =
 
 export interface ToolCall { id: string; type: "function"; function: { name: string; arguments: string } }
 
-export type LlmEvent = { type: "text"; delta: string } | { type: "done"; toolCalls: ToolCall[]; text: string };
+export type LlmEvent =
+  | { type: "text"; delta: string }
+  | { type: "done"; toolCalls: ToolCall[]; text: string; finishReason?: string };
 
-export async function* chatStream(messages: Message[], tools: ToolDef[], signal: AbortSignal): AsyncGenerator<LlmEvent> {
+function llmParams(maxTokens: number): Record<string, unknown> {
+  const out: Record<string, unknown> = { [config.llm.tokenParam]: maxTokens };
+  if (config.llm.temperatureRaw !== "" && !/^(o\d|gpt-5)/i.test(config.llm.model)) {
+    out.temperature = config.llm.temperature;
+  }
+  return out;
+}
+
+export async function* chatStream(
+  messages: Message[],
+  tools: ToolDef[],
+  signal: AbortSignal,
+  maxTokensOverride?: number,
+): AsyncGenerator<LlmEvent> {
+  const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(25_000)]);
+  const body: Record<string, unknown> = {
+    model: config.llm.model,
+    messages,
+    tools,
+    tool_choice: "auto",
+    stream: true,
+    ...llmParams(maxTokensOverride ?? config.llm.maxTokens),
+  };
+  if (tools.length && config.llm.provider === "openai") body.parallel_tool_calls = false;
+
   const r = await fetch(`${config.llm.baseUrl}/chat/completions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${config.llm.apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: config.llm.model, messages, tools, tool_choice: "auto", stream: true,
-      temperature: config.llm.temperature, max_tokens: config.llm.maxTokens,
-    }),
-    signal,
+    body: JSON.stringify(body),
+    signal: reqSignal,
   });
   if (!r.ok || !r.body) {
     log.error("llm error", { status: r.status, requestId: r.headers.get("x-request-id") ?? null });
@@ -30,6 +53,7 @@ export async function* chatStream(messages: Message[], tools: ToolDef[], signal:
   const dec = new TextDecoder();
   let buf = "";
   let text = "";
+  let finishReason: string | undefined;
   const calls: ToolCall[] = [];
   for (;;) {
     const { done, value } = await reader.read();
@@ -44,7 +68,9 @@ export async function* chatStream(messages: Message[], tools: ToolDef[], signal:
       if (data === "[DONE]") continue;
       let j: any;
       try { j = JSON.parse(data); } catch { continue; }
-      const d = j.choices?.[0]?.delta;
+      const choice = j.choices?.[0];
+      if (choice?.finish_reason) finishReason = choice.finish_reason;
+      const d = choice?.delta;
       if (!d) continue;
       if (typeof d.content === "string" && d.content) { text += d.content; yield { type: "text", delta: d.content }; }
       for (const tc of d.tool_calls ?? []) {
@@ -56,7 +82,7 @@ export async function* chatStream(messages: Message[], tools: ToolDef[], signal:
       }
     }
   }
-  yield { type: "done", toolCalls: calls.filter(Boolean), text };
+  yield { type: "done", toolCalls: calls.filter(Boolean), text, finishReason };
 }
 
 /** Two-sentence summary for the clinic dashboard (same BAA-covered vendor). */
@@ -67,7 +93,7 @@ export async function summarize(transcript: string): Promise<string | null> {
       method: "POST",
       headers: { Authorization: `Bearer ${config.llm.apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: config.llm.summaryModel, max_tokens: 120,
+        model: config.llm.summaryModel, ...llmParams(120),
         messages: [
           { role: "system", content: "Summarize this dental clinic phone call for the front desk in at most two short sentences: who called, what they wanted, and what was done or still needs follow-up. No extra health details." },
           { role: "user", content: transcript.slice(0, 12000) },

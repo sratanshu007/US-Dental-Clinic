@@ -12,12 +12,23 @@ const PHONE_HMAC_KEY = crypto.createHmac("sha256", Buffer.from(config.encryption
 /** Normalize a date of birth to YYYY-MM-DD, or null if it isn't a plausible DOB. */
 export function normalizeDob(input: string | null | undefined): string | null {
   if (!input) return null;
-  const s = input.trim();
-  const formats = ["yyyy-MM-dd", "M/d/yyyy", "MM/dd/yyyy", "M-d-yyyy", "LLLL d yyyy", "LLLL d, yyyy", "LLL d yyyy", "LLL d, yyyy"];
+  // Strip English ordinal suffixes (1st, 2nd, 3rd, 12th) and collapse extra whitespace
+  const s = input.trim().replace(/\b(\d{1,2})(st|nd|rd|th)\b/gi, "$1").replace(/\s+/g, " ");
+  const formats = [
+    "yyyy-M-d", "yyyy/M/d", "yyyy.M.d",
+    "M/d/yyyy", "M-d-yyyy", "M.d.yyyy",
+    "M/d/yy", "M-d-yy", "M.d.yy",
+    "LLLL d yyyy", "LLLL d, yyyy", "LLL d yyyy", "LLL d, yyyy",
+    "d LLLL yyyy", "d LLL yyyy",
+  ];
+  const nowUtc = DateTime.utc();
   for (const f of formats) {
-    const d = DateTime.fromFormat(s, f, { zone: "utc" });
+    let d = DateTime.fromFormat(s, f, { zone: "utc", locale: "en-US" });
     if (d.isValid) {
-      const age = DateTime.utc().diff(d, "years").years;
+      if (f.endsWith("yy") && !f.endsWith("yyyy") && d.year > nowUtc.year) {
+        d = d.minus({ years: 100 });
+      }
+      const age = nowUtc.diff(d, "years").years;
       if (age < 0 || age > 120) return null;
       return d.toISODate();
     }
@@ -41,7 +52,7 @@ export function hashesEqual(a: string | null | undefined, b: string | null | und
 }
 
 const norm = (s: string | null | undefined) =>
-  (s ?? "").normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z]/g, "");
+  (s ?? "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^\p{L}]/gu, "");
 
 /** Loose first-name match: "Jon" vs "John" is not a match; case, accents and spaces are ignored. */
 export function sameName(a: string | null | undefined, b: string | null | undefined): boolean {

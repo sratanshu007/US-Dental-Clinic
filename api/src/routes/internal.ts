@@ -20,6 +20,7 @@ import { notifyClinic } from "../services/notify";
 import { saveRecording } from "../services/recordings";
 import { maybeAskForReview } from "../services/reviews";
 import { sendSms } from "../services/sms";
+import { retryOrFail, transitionTask } from "../services/tasks";
 import { billingAllowsService, features } from "../services/plans";
 import {
   bookAppointment, findNextSlots, findPatientForPhone, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
@@ -222,11 +223,14 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       const a = z.object({
         date: z.string().max(60).optional(),
         partOfDay: z.enum(["morning", "afternoon", "evening", "any"]).optional(),
+        after: z.string().max(10).optional(),
+        before: z.string().max(10).optional(),
+        time: z.string().max(10).optional(),
         serviceId: z.string().optional(),
         providerId: z.string().optional(),
       }).parse(args);
 
-      // Resolve relative/human dates ("today", "tomorrow", "12/14/2026", "December 14") into YYYY-MM-DD in clinic tz
+      // Resolve relative/human dates ("today", "tomorrow", "12/14/2026", "January 5") into YYYY-MM-DD in clinic tz
       let resolvedDate: string | undefined;
       if (a.date) {
         const raw = a.date.trim();
@@ -236,13 +240,36 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         else if (low === "tomorrow") resolvedDate = nowLocal.plus({ days: 1 }).toISODate()!;
         else if (/^\d{4}-\d{2}-\d{2}/.test(raw)) resolvedDate = raw.slice(0, 10);
         else {
-          const parsed =
-            DateTime.fromFormat(raw, "M/d/yyyy", { zone: tz }).isValid ? DateTime.fromFormat(raw, "M/d/yyyy", { zone: tz }) :
-            DateTime.fromFormat(raw, "MM/dd/yyyy", { zone: tz }).isValid ? DateTime.fromFormat(raw, "MM/dd/yyyy", { zone: tz }) :
-            DateTime.fromFormat(raw, "LLLL d, yyyy", { zone: tz }).isValid ? DateTime.fromFormat(raw, "LLLL d, yyyy", { zone: tz }) :
-            DateTime.fromFormat(raw, "MMMM d", { zone: tz }).isValid ? DateTime.fromFormat(raw, "MMMM d", { zone: tz }).set({ year: nowLocal.year }) :
-            DateTime.fromISO(raw, { zone: tz });
-          if (parsed.isValid) resolvedDate = parsed.toISODate()!;
+          const fmtsWithYear = ["M/d/yyyy", "MM/dd/yyyy", "M-d-yyyy", "LLLL d, yyyy", "LLLL d yyyy", "LLL d, yyyy", "LLL d yyyy"];
+          const fmtsNoYear = ["LLLL d", "LLL d", "M/d"];
+          let parsed: DateTime = DateTime.invalid("unparsed");
+          for (const f of fmtsWithYear) {
+            const d = DateTime.fromFormat(raw, f, { zone: tz, locale: "en-US" });
+            if (d.isValid) { parsed = d; break; }
+          }
+          if (!parsed.isValid) {
+            for (const f of fmtsNoYear) {
+              let d = DateTime.fromFormat(raw, f, { zone: tz, locale: "en-US" });
+              if (d.isValid) {
+                d = d.set({ year: nowLocal.year });
+                // S-1: if month-day already passed this year, roll to next year
+                if (d.startOf("day") < nowLocal.startOf("day")) d = d.plus({ years: 1 });
+                parsed = d;
+                break;
+              }
+            }
+          }
+          if (!parsed.isValid) {
+            const iso = DateTime.fromISO(raw, { zone: tz });
+            if (iso.isValid) parsed = iso;
+          }
+          if (!parsed.isValid) {
+            return res.json({ slots: [], ok: false, error: "Could not understand that date. Ask for the month and day." });
+          }
+          if (parsed > nowLocal.plus({ months: 12 })) {
+            return res.json({ slots: [], ok: false, error: "That date is more than 12 months out. Ask for a closer date." });
+          }
+          resolvedDate = parsed.toISODate()!;
         }
       }
 
@@ -268,11 +295,34 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
 
       let slots = resolvedDate
         ? await getAvailability({ clinicId: clinic.id, date: resolvedDate, serviceId: resolvedServiceId, providerId: resolvedProviderId })
-        : await findNextSlots({ clinicId: clinic.id, serviceId: resolvedServiceId, providerId: resolvedProviderId, partOfDay: a.partOfDay, limit: 6 });
+        : await findNextSlots({ clinicId: clinic.id, serviceId: resolvedServiceId, providerId: resolvedProviderId, partOfDay: a.partOfDay, limit: 12 });
       if (resolvedDate && a.partOfDay && a.partOfDay !== "any") {
         slots = slots.filter((s) => {
           const h = DateTime.fromISO(s.startAt).setZone(tz).hour;
           return a.partOfDay === "morning" ? h < 12 : a.partOfDay === "afternoon" ? h >= 12 && h < 17 : h >= 17;
+        });
+      }
+      // S-2: filter by after / before / time BEFORE thinning
+      const toMin = (hhmm?: string) => {
+        if (!hhmm) return null;
+        const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+        return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+      };
+      const afterMin = toMin(a.after);
+      const beforeMin = toMin(a.before);
+      const targetMin = toMin(a.time);
+      if (afterMin !== null || beforeMin !== null) {
+        slots = slots.filter((s) => {
+          const dt = DateTime.fromISO(s.startAt).setZone(tz);
+          const mins = dt.hour * 60 + dt.minute;
+          return (afterMin === null || mins >= afterMin) && (beforeMin === null || mins <= beforeMin);
+        });
+      }
+      if (targetMin !== null && slots.length) {
+        slots = [...slots].sort((x, y) => {
+          const dx = DateTime.fromISO(x.startAt).setZone(tz);
+          const dy = DateTime.fromISO(y.startAt).setZone(tz);
+          return Math.abs(dx.hour * 60 + dx.minute - targetMin) - Math.abs(dy.hour * 60 + dy.minute - targetMin);
         });
       }
       // Offer a short list — easier to say on the phone
@@ -592,9 +642,10 @@ internalRouter.post("/calls/:id/end", ah(async (req, res) => {
     q.slowReplies && `${q.slowReplies} slow repl(ies), max ${q.maxReplyMs} ms`,
     q.slowTools && `${q.slowTools} slow lookup(s)`,
   ].filter(Boolean) as string[] : [];
+  const dur = b.durationSec ?? Math.round((Date.now() - call.startedAt.getTime()) / 1000);
   await db.update(schema.calls).set({
     endedAt: new Date(),
-    durationSec: b.durationSec ?? Math.round((Date.now() - call.startedAt.getTime()) / 1000),
+    durationSec: dur,
     transcriptEnc: encrypt(b.transcript),
     summaryEnc: encrypt(b.summary),
     outcome: call.outcome ?? b.outcome ?? "INFO",
@@ -604,8 +655,9 @@ internalRouter.post("/calls/:id/end", ah(async (req, res) => {
   // Ops alert without any patient data: which clinic and call, and what went wrong
   if (reasons.length) void alert(`call-quality-${call.clinicId}`, `Call needs review (clinic ${call.clinicId}, call ${call.id}): ${reasons.join(", ")}`, 15);
   await missedCallTextBack(call, b.durationSec ?? null);
-  if (call.taskId) {
-    await db.update(schema.outboundTasks).set({ status: "DONE" }).where(eq(schema.outboundTasks.id, call.taskId));
+  const finalOutcome = call.outcome ?? b.outcome ?? "INFO";
+  if (call.taskId && (dur >= 10 || ["BOOKED", "RESCHEDULED", "FEEDBACK", "LEAD"].includes(finalOutcome))) {
+    await transitionTask(call.taskId, ["IN_PROGRESS"], "DONE");
   }
   res.json({ ok: true });
 }));
@@ -627,8 +679,10 @@ async function missedCallTextBack(call: typeof schema.calls.$inferSelect, durati
     if (!clinic.missedCallTextBack || !clinic.smsEnabled) return;
     const phone = normalizeUsPhone(call.fromNumber);
     if (!phone) return;
-    const patient = await upsertPatient(clinic.id, phone);
-    if (patient.smsOptOut) return;
+    // X-3: never create a ghost patient row for a missed call
+    const lookup = await findPatientForPhone(clinic.id, phone, {});
+    const patient = lookup.kind === "match" ? lookup.patient : lookup.kind === "ambiguous" ? lookup.candidates[0] : null;
+    if (!patient || patient.smsOptOut || !patient.smsConsent) return;
     const recent = await db.query.smsMessages.findFirst({
       where: and(eq(schema.smsMessages.patientId, patient.id), eq(schema.smsMessages.purpose, "MISSED_CALL"),
         gte(schema.smsMessages.createdAt, new Date(Date.now() - 86400_000))),
@@ -658,14 +712,9 @@ internalRouter.post("/tasks/:id/result", ah(async (req, res) => {
   const task = await db.query.outboundTasks.findFirst({ where: eq(schema.outboundTasks.id, req.params.id) });
   if (!task) throw notFound();
   if (b.status === "DONE") {
-    await db.update(schema.outboundTasks).set({ status: "DONE" }).where(eq(schema.outboundTasks.id, task.id));
-  } else if (task.attempts >= task.maxAttempts) {
-    await db.update(schema.outboundTasks).set({ status: "FAILED", lastError: b.error ?? b.status }).where(eq(schema.outboundTasks.id, task.id));
+    await transitionTask(task.id, ["IN_PROGRESS", "PENDING"], "DONE");
   } else {
-    // Retry next day-ish (dispatcher moves it into calling hours)
-    await db.update(schema.outboundTasks).set({
-      status: "PENDING", lastError: b.error ?? b.status, nextAttemptAt: new Date(Date.now() + 20 * 3600_000),
-    }).where(eq(schema.outboundTasks.id, task.id));
+    await retryOrFail(task, b.error ?? b.status, 20 * 3600_000);
   }
   res.json({ ok: true });
 }));

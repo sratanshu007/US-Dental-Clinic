@@ -78,6 +78,13 @@
       "when": 1797316445035,
       "tag": "0010_patients_phone_nonunique_and_verify_attempts",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797317854981,
+      "tag": "0011_reminder_outbox_and_job_runs",
+      "breakpoints": true
     }
   ]
 }

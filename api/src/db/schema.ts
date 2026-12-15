@@ -242,6 +242,11 @@ export const appointments = pgTable("appointments", {
   source: bookingSourceEnum("source").notNull().default("STAFF"),
   reason: text("reason"),
   reminderSentAt: timestamp("reminder_sent_at", { withTimezone: true }),
+  reminderClaimId: text("reminder_claim_id"),
+  reminderClaimedAt: timestamp("reminder_claimed_at", { withTimezone: true }),
+  reminderAttempts: integer("reminder_attempts").notNull().default(0),
+  reminderNextAt: timestamp("reminder_next_at", { withTimezone: true }),
+  reminderSkippedReason: text("reminder_skipped_reason"),
   confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
   statusChangedAt: timestamp("status_changed_at", { withTimezone: true }),
   rescheduledFromId: text("rescheduled_from_id"),
@@ -338,6 +343,7 @@ export const smsMessages = pgTable("sms_messages", {
   id: id(),
   clinicId: text("clinic_id").notNull().references(() => clinics.id),
   patientId: text("patient_id").references(() => patients.id),
+  appointmentId: text("appointment_id").references(() => appointments.id),
   direction: text("direction").notNull(), // OUT | IN
   fromNumber: text("from_number").notNull(),
   toNumber: text("to_number").notNull(),
@@ -392,6 +398,13 @@ export const verifyAttempts = pgTable("verify_attempts", {
   index("verify_attempts_phone_at").on(t.clinicId, t.phoneHash, t.at),
   index("verify_attempts_patient_at").on(t.patientId, t.at),
 ]);
+
+export const jobRuns = pgTable("job_runs", {
+  name: text("name").primaryKey(),
+  startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+  error: text("error"),
+});
 
 export const auditLogs = pgTable("audit_logs", {
   id: id(),

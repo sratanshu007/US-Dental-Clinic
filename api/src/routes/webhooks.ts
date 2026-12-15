@@ -11,7 +11,7 @@ import { formatUsPhone, normalizeUsPhone } from "../lib/phone";
 import { speakable } from "../lib/time";
 import { requestReschedule } from "../services/crm";
 import { notifyClinic } from "../services/notify";
-import { setAppointmentStatus, upsertPatient } from "../services/scheduling";
+import { findPatientForPhone, setAppointmentStatus } from "../services/scheduling";
 import { maybeAskForReview } from "../services/reviews";
 import { sendSms } from "../services/sms";
 
@@ -49,12 +49,15 @@ webhookRouter.post("/plivo/sms", ah(async (req, res) => {
 
   const clinic = await db.query.clinics.findFirst({ where: eq(schema.clinics.aiPhoneNumber, to) });
   if (!clinic) return res.status(200).send("ignored");
-  const patient = await upsertPatient(clinic.id, from);
+  const lookup = await findPatientForPhone(clinic.id, from, {});
+  const patient = lookup.kind === "match" ? lookup.patient : lookup.kind === "ambiguous" ? lookup.candidates[0] : null;
 
-  await db.insert(schema.smsMessages).values({
-    clinicId: clinic.id, patientId: patient.id, direction: "IN", fromNumber: from, toNumber: to,
-    bodyEnc: encrypt(text)!, purpose: "REPLY", providerMessageId: req.body.MessageUUID, status: "received",
-  });
+  const inserted = await db.insert(schema.smsMessages).values({
+    clinicId: clinic.id, patientId: patient?.id ?? null, direction: "IN", fromNumber: from, toNumber: to,
+    bodyEnc: encrypt(text)!, purpose: "REPLY", providerMessageId: req.body.MessageUUID ?? null, status: "received",
+  }).onConflictDoNothing().returning({ id: schema.smsMessages.id });
+  if (!inserted.length) return res.status(200).send("ok");
+  if (!patient) return res.status(200).send("ok");
 
   const word = text.toUpperCase().replace(/[^A-Z0-9 ]/g, "").trim();
 

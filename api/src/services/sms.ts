@@ -21,7 +21,7 @@ export async function sendSms(
   patient: Patient,
   text: string,
   purpose: SmsPurpose,
-  opts: { skipConsentCheck?: boolean } = {},
+  opts: { skipConsentCheck?: boolean; appointmentId?: string } = {},
 ): Promise<{ sent: boolean; reason?: string }> {
   if (!clinic.smsEnabled) return { sent: false, reason: "SMS disabled for clinic" };
   if (patient.smsOptOut && purpose !== "OPT_OUT") return { sent: false, reason: "Patient opted out" };
@@ -50,6 +50,7 @@ export async function sendSms(
   await db.insert(schema.smsMessages).values({
     clinicId: clinic.id,
     patientId: patient.id,
+    appointmentId: opts.appointmentId ?? null,
     direction: "OUT",
     fromNumber: clinic.aiPhoneNumber,
     toNumber: patient.phone,
