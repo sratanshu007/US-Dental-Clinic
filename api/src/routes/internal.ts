@@ -128,18 +128,29 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   }).returning();
   const f = features(clinic);
 
-  const [services, providers, openSlots] = await Promise.all([
+  const now = DateTime.now().setZone(clinic.timezone);
+  const todayISO = now.toISODate()!;
+  const tomorrowISO = now.plus({ days: 1 }).toISODate()!;
+  const [services, providers, todaySlots, fallbackSlots] = await Promise.all([
     db.query.services.findMany({
       where: and(eq(schema.services.clinicId, clinicId), eq(schema.services.active, true)),
     }),
     db.query.providers.findMany({
       where: and(eq(schema.providers.clinicId, clinicId), eq(schema.providers.active, true)),
     }),
+    getAvailability({ clinicId: clinic.id, date: todayISO }).catch(() => []),
     findNextSlots({ clinicId: clinic.id, limit: 6 }).catch(() => []),
   ]);
-  const now = DateTime.now().setZone(clinic.timezone);
-  const todayISO = now.toISODate();
-  const tomorrowISO = now.plus({ days: 1 }).toISODate();
+  // Prioritize today's live dashboard/open slots first; only include future days if today has fewer than 6 openings
+  const seenStart = new Set(todaySlots.slice(0, 6).map((s) => s.startAt));
+  const openSlots = [...todaySlots.slice(0, 6)];
+  for (const s of fallbackSlots) {
+    if (openSlots.length >= 6) break;
+    if (!seenStart.has(s.startAt)) {
+      seenStart.add(s.startAt);
+      openSlots.push(s);
+    }
+  }
   const labelSlot = (startAt: string, label: string) => {
     const iso = DateTime.fromISO(startAt).setZone(clinic.timezone).toISODate();
     if (iso === todayISO) return `Today (${label})`;
@@ -233,15 +244,19 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       // Resolve relative/human dates ("today", "tomorrow", "12/14/2026", "January 5") into YYYY-MM-DD in clinic tz
       let resolvedDate: string | undefined;
       if (a.date) {
-        const raw = a.date.trim();
+        const raw = a.date.trim()
+          .replace(/^(mon(day)?|tue(sday)?|wed(nesday)?|thu(rsday)?|fri(day)?|sat(urday)?|sun(day)?),?\s+/i, "")
+          .replace(/\b(\d{1,2})(st|nd|rd|th)\b/gi, "$1")
+          .replace(/\s+/g, " ")
+          .trim();
         const low = raw.toLowerCase();
         const nowLocal = DateTime.now().setZone(tz);
         if (low === "today") resolvedDate = nowLocal.toISODate()!;
         else if (low === "tomorrow") resolvedDate = nowLocal.plus({ days: 1 }).toISODate()!;
         else if (/^\d{4}-\d{2}-\d{2}/.test(raw)) resolvedDate = raw.slice(0, 10);
         else {
-          const fmtsWithYear = ["M/d/yyyy", "MM/dd/yyyy", "M-d-yyyy", "LLLL d, yyyy", "LLLL d yyyy", "LLL d, yyyy", "LLL d yyyy"];
-          const fmtsNoYear = ["LLLL d", "LLL d", "M/d"];
+          const fmtsWithYear = ["M/d/yyyy", "MM/dd/yyyy", "M-d-yyyy", "LLLL d, yyyy", "LLLL d yyyy", "LLL d, yyyy", "LLL d yyyy", "d LLLL yyyy", "d LLL yyyy"];
+          const fmtsNoYear = ["LLLL d", "LLL d", "d LLLL", "d LLL", "M/d", "M-d"];
           let parsed: DateTime = DateTime.invalid("unparsed");
           for (const f of fmtsWithYear) {
             const d = DateTime.fromFormat(raw, f, { zone: tz, locale: "en-US" });

@@ -312,16 +312,14 @@ export async function findNextSlots(opts: {
     if (dayFree.length) perDaySlots.push(dayFree);
   }
 
+  // Prioritize today's/soonest day's slots first so all of today's live slots appear before jumping days
   const out: Slot[] = [];
-  for (let pass = 0; out.length < limit; pass++) {
-    let added = false;
-    for (const day of perDaySlots) {
-      if (pass < day.length && out.length < limit) {
-        out.push(day[pass]);
-        added = true;
-      }
+  for (const day of perDaySlots) {
+    for (const s of day) {
+      if (out.length >= limit) break;
+      out.push(s);
     }
-    if (!added) break;
+    if (out.length >= limit) break;
   }
   return out;
 }
