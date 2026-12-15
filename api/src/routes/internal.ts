@@ -9,7 +9,7 @@ import { db, schema } from "../db";
 import type { Patient } from "../db/schema";
 import { audit } from "../lib/audit";
 import { encrypt } from "../lib/crypto";
-import { dobHash, MAX_VERIFY_ATTEMPTS, normalizeDob, sameName } from "../lib/identity";
+import { dobHash, hashesEqual, MAX_VERIFY_ATTEMPTS, normalizeDob, phoneHash, sameName, VERIFY_LOCK_MINUTES } from "../lib/identity";
 import { alert } from "../lib/alerts";
 import { ah, badRequest, HttpError, notFound } from "../lib/http";
 import { formatUsPhone, normalizeUsPhone } from "../lib/phone";
@@ -22,7 +22,7 @@ import { maybeAskForReview } from "../services/reviews";
 import { sendSms } from "../services/sms";
 import { billingAllowsService, features } from "../services/plans";
 import {
-  bookAppointment, findNextSlots, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
+  bookAppointment, findNextSlots, findPatientForPhone, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
 } from "../services/scheduling";
 
 export const internalRouter = Router();
@@ -103,17 +103,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     if (!clinic.aiEnabled) return res.json({ available: false, reason: "AI_DISABLED", fallbackTransfer: clinic.transferNumber ?? null });
     if (!billingAllowsService(clinic)) return res.json({ available: false, reason: "BILLING", fallbackTransfer: clinic.transferNumber ?? null });
     clinicId = clinic.id;
-    const from = normalizeUsPhone(b.from);
-    if (from) {
-      const candidates = await db.query.patients.findMany({
-        where: and(eq(schema.patients.clinicId, clinicId), eq(schema.patients.phone, from)),
-      });
-      patient = candidates.length === 1 ? candidates[0] : (candidates[0] ?? null);
-      if (candidates.length > 1) {
-        // Multi-patient phone: don't tag the call with John Wick before Mike verifies or books
-        (req as any)._multiPatient = true;
-      }
-    }
+    // P0-3: Inbound caller ID is never proof of identity; do not resolve or leak patient info on /calls/start.
   } else {
     if (!b.taskId) throw badRequest("taskId required for outbound");
     const task = await db.query.outboundTasks.findFirst({
@@ -130,7 +120,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   }
 
   const clinic = await getClinic(clinicId);
-  const initialPatientId = (b.direction === "INBOUND" && (req as any)._multiPatient) ? null : (patient?.id ?? null);
+  const initialPatientId = b.direction === "INBOUND" ? null : (patient?.id ?? null);
   const [call] = await db.insert(schema.calls).values({
     clinicId, patientId: initialPatientId, appointmentId, taskId: b.taskId ?? null, plivoCallUuid: b.plivoCallUuid ?? null,
     direction: b.direction, purpose, fromNumber: b.from, toNumber: b.to,
@@ -176,17 +166,13 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     services: services.map((s) => ({ id: s.id, name: s.name, durationMin: s.durationMin, description: s.description })),
     providers: providers.map((p) => ({ id: p.id, name: p.name, title: p.title })),
     openSlots: openSlots.map((s) => ({ startAt: s.startAt, when: labelSlot(s.startAt, s.label), provider: s.providerName })),
-    // Inbound: caller ID can be spoofed, so the agent only learns whether the number is known.
-    // Details come from find_my_appointments after the caller gives their first name.
+    // Inbound: caller ID can be spoofed, so patient is always null until verify_caller succeeds.
     // Outbound: we dialed a number on file; the agent confirms it is talking to this person first.
-    patient: patient
-      ? b.direction === "INBOUND"
-        ? { known: true, isNew: patient.isNew, smsConsent: patient.smsConsent, hasDob: !!patient.dobHash }
-        : {
-          known: true, isNew: patient.isNew, smsConsent: patient.smsConsent, firstName: patient.firstName, hasDob: !!patient.dobHash,
-          // Recall calls: roughly how long since the last visit ("about 7 months"), never the reason for it
-          monthsSinceVisit: purpose === "RECALL" && patient.lastVisitAt ? Math.max(1, Math.round((Date.now() - patient.lastVisitAt.getTime()) / (30.4 * 86400_000))) : undefined,
-        }
+    patient: b.direction === "OUTBOUND" && patient
+      ? {
+        known: true, isNew: patient.isNew, smsConsent: patient.smsConsent, firstName: patient.firstName, hasDob: !!patient.dobHash,
+        monthsSinceVisit: purpose === "RECALL" && patient.lastVisitAt ? Math.max(1, Math.round((Date.now() - patient.lastVisitAt.getTime()) / (30.4 * 86400_000))) : undefined,
+      }
       : null,
     missedAppointment,
     features: f,
@@ -313,17 +299,21 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         return res.json({ ok: false, error: "That date of birth didn't sound right. Ask again for month, day and year." });
       }
       if (!bookPhone) return res.json({ ok: false, error: "Need a phone number for the appointment. Ask the caller for their 10 digit number." });
-      // Multi-person phone support: match existing patient on this phone by name + DOB
+      // Multi-person phone support: match existing patient on this phone without silent fallback
       const targetDobHash = a.dateOfBirth ? dobHash(normalizeDob(a.dateOfBirth)!) : null;
-      const candidates = await db.query.patients.findMany({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, bookPhone)) });
-      const onFile = candidates.find((c) => c.firstName && sameName(c.firstName, a.firstName) && (!targetDobHash || !c.dobHash || c.dobHash === targetDobHash))
-        ?? (targetDobHash ? candidates.find((c) => c.dobHash === targetDobHash) : undefined)
-        ?? candidates.find((c) => !c.firstName && !c.dobHash)
-        ?? null;
+      const lookup = await findPatientForPhone(
+        clinic.id,
+        bookPhone,
+        { firstName: a.firstName, lastName: a.lastName, dobHash: targetDobHash },
+      );
+      if (lookup.kind === "ambiguous") {
+        return res.json({ ok: false, error: "Ask for the last name and date of birth to tell the people on this number apart." });
+      }
+      const onFile = lookup.kind === "match" ? lookup.patient : null;
       const mayEdit = !onFile || call.verifiedPatientId === onFile.id;
       try {
-        const appt = await bookAppointment({
-          clinicId: clinic.id, patientPhone: bookPhone,
+        const { appointment: appt, patientId, patientCreated } = await bookAppointment({
+          clinicId: clinic.id, patientId: onFile?.id, patientPhone: bookPhone,
           firstName: mayEdit || !onFile?.firstName ? a.firstName : undefined,
           lastName: mayEdit || !onFile?.lastName ? a.lastName : undefined,
           startAt: a.startAt, serviceId: a.serviceId, providerId: a.providerId, reason: a.reason,
@@ -332,9 +322,16 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
           callConsent: a.callConsent === true && mayEdit ? true : undefined,
           dateOfBirth: a.dateOfBirth,
           insurance: mayEdit ? a.insurance : undefined,
+          allowEditExisting: mayEdit,
           source: call.direction === "INBOUND" ? "AI_CALL" : "AI_OUTBOUND",
         });
-        await db.update(schema.calls).set({ patientId: appt.patientId, verifiedPatientId: call.verifiedPatientId ?? appt.patientId, verifiedAt: call.verifiedAt ?? new Date() }).where(eq(schema.calls.id, call.id));
+        // P0-1: Never auto-verify an existing patient on booking; only a brand-new patient created in this call
+        const callPatch: Record<string, any> = { patientId };
+        if (patientCreated && !call.verifiedPatientId) {
+          callPatch.verifiedPatientId = patientId;
+          callPatch.verifiedAt = new Date();
+        }
+        await db.update(schema.calls).set(callPatch).where(eq(schema.calls.id, call.id));
         await setOutcome(call.id, "BOOKED", appt.id);
         // CRM: move an open lead to "Appointment booked", or add new patients as a contact
         const when = speakable(appt.startAt, tz);
@@ -367,60 +364,77 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
     }
 
     case "verify_caller": {
-      // Caller ID can be spoofed: before reading out or changing an existing appointment, the caller must
-      // give the first name AND date of birth on file (or last name, for patients with no DOB on file yet).
+      // Caller ID can be spoofed: strict two-factor check (firstName + dateOfBirth) with cross-call lockout.
       const a = z.object({
         firstName: z.string().min(1).max(60),
         lastName: z.string().max(60).optional(),
         dateOfBirth: z.string().max(40).optional(),
       }).parse(args);
-      if (!phone) return res.json({ verified: false, message: "Caller ID unavailable. Offer to have the front desk call back." });
+      if (!phone) return res.json({ verified: false });
       if (call.verifiedPatientId) return res.json({ verified: true });
-      if (call.verifyAttempts >= MAX_VERIFY_ATTEMPTS) {
-        return res.json({ verified: false, locked: true, message: "Too many attempts. Do not share any details. Offer a callback from the front desk with save_inquiry." });
+      const dob = normalizeDob(a.dateOfBirth);
+      if (!dob) {
+        return res.json({ ok: false, error: "need first name and date of birth" });
       }
-      const candidates = await db.query.patients.findMany({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, phone)) });
-      const [{ verifyAttempts }] = await db.update(schema.calls)
-        .set({ verifyAttempts: sql`${schema.calls.verifyAttempts} + 1` })
-        .where(eq(schema.calls.id, call.id)).returning({ verifyAttempts: schema.calls.verifyAttempts });
-      const left = MAX_VERIFY_ATTEMPTS - verifyAttempts;
-      const fail = async (needs?: string) => {
+      const pHash = phoneHash(clinic.id, phone);
+      const now = Date.now();
+      const dayAgo = new Date(now - 24 * 3600_000);
+      const lockCutoff = new Date(now - VERIFY_LOCK_MINUTES * 60_000);
+
+      // Check phone lock BEFORE comparing any patient record
+      const recentPhoneFails = await db.query.verifyAttempts.findMany({
+        where: and(
+          eq(schema.verifyAttempts.clinicId, clinic.id),
+          eq(schema.verifyAttempts.phoneHash, pHash),
+          eq(schema.verifyAttempts.ok, false),
+          gte(schema.verifyAttempts.at, dayAgo),
+        ),
+        orderBy: (v, { desc }) => [desc(v.at)],
+      });
+      if (recentPhoneFails.length >= MAX_VERIFY_ATTEMPTS && recentPhoneFails[0].at >= lockCutoff) {
+        return res.json({ verified: false, locked: true });
+      }
+
+      const candidates = await db.query.patients.findMany({
+        where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, phone)),
+      });
+      const h = dobHash(dob);
+      const match = candidates.find((c) => sameName(c.firstName, a.firstName) && c.dobHash && hashesEqual(c.dobHash, h));
+
+      if (match) {
+        const recentPatientFails = await db.query.verifyAttempts.findMany({
+          where: and(
+            eq(schema.verifyAttempts.patientId, match.id),
+            eq(schema.verifyAttempts.ok, false),
+            gte(schema.verifyAttempts.at, dayAgo),
+          ),
+          orderBy: (v, { desc }) => [desc(v.at)],
+        });
+        if (recentPatientFails.length >= MAX_VERIFY_ATTEMPTS && recentPatientFails[0].at >= lockCutoff) {
+          return res.json({ verified: false, locked: true });
+        }
+      }
+
+      await db.insert(schema.verifyAttempts).values({
+        clinicId: clinic.id,
+        phoneHash: pHash,
+        patientId: match?.id ?? null,
+        callId: call.id,
+        ok: !!match,
+      });
+
+      if (!match) {
         await log("IDENTITY_MISMATCH");
-        if (left <= 0) {
-          await notifyClinic(clinic.id, "SECURITY", "Caller failed identity check", "A caller could not verify their identity 3 times. Review the call in the dashboard.", `/calls/${call.id}`);
-          return res.json({ verified: false, locked: true, message: "Could not verify. Do not share any details. Offer a callback from the front desk." });
+        if (recentPhoneFails.length + 1 >= MAX_VERIFY_ATTEMPTS) {
+          await notifyClinic(clinic.id, "SECURITY", "Caller failed identity check", "A caller could not verify their identity after repeated attempts. Review the call in the dashboard.", `/calls/${call.id}`);
+          return res.json({ verified: false, locked: true });
         }
-        return res.json({ verified: false, attemptsLeft: left, message: needs ?? "Details don't match our records. Do not share any appointment details. You may ask them to repeat once." });
-      };
-      const nameMatches = candidates.filter((c) => sameName(c.firstName, a.firstName));
-      if (!nameMatches.length) return fail();
-      let p = nameMatches[0];
-      if (nameMatches.some((c) => c.dobHash)) {
-        const dob = normalizeDob(a.dateOfBirth);
-        if (!dob) { // Not counted as a miss: they just haven't said it yet
-          await db.update(schema.calls).set({ verifyAttempts: sql`${schema.calls.verifyAttempts} - 1` }).where(eq(schema.calls.id, call.id));
-          return res.json({ verified: false, needs: "dateOfBirth", message: "Ask for their date of birth (month, day and year), then call verify_caller again." });
-        }
-        const h = dobHash(dob);
-        const dobMatch = nameMatches.find((c) => c.dobHash === h);
-        if (!dobMatch) return fail();
-        p = dobMatch;
-      } else {
-        if (!p.lastName) {
-          // Only a first name on file: weakest case. Allow, but staff can add a DOB in the dashboard.
-        } else if (!a.lastName) {
-          await db.update(schema.calls).set({ verifyAttempts: sql`${schema.calls.verifyAttempts} - 1` }).where(eq(schema.calls.id, call.id));
-          return res.json({ verified: false, needs: "lastName", message: "Ask for their last name, then call verify_caller again." });
-        } else {
-          const lastMatch = nameMatches.find((c) => sameName(c.lastName, a.lastName!));
-          if (!lastMatch) return fail();
-          p = lastMatch;
-        }
+        return res.json({ verified: false });
       }
-      await db.update(schema.calls).set({ verifiedPatientId: p.id, verifiedAt: new Date(), patientId: p.id }).where(eq(schema.calls.id, call.id));
+
+      await db.update(schema.calls).set({ verifiedPatientId: match.id, verifiedAt: new Date(), patientId: match.id }).where(eq(schema.calls.id, call.id));
       await log("IDENTITY_VERIFIED");
-      // Ask for a DOB next time if we don't have one yet
-      return res.json({ verified: true, askDobForRecords: !p.dobHash });
+      return res.json({ verified: true });
     }
 
     case "find_my_appointments": {
@@ -462,7 +476,7 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       const a = z.object({ appointmentId: z.string(), newStartAt: z.string() }).parse(args);
       const old = await ownedAppointment(call, clinic.id, phone, a.appointmentId);
       try {
-        const appt = await bookAppointment({
+        const { appointment: appt } = await bookAppointment({
           clinicId: clinic.id, patientId: old.patientId, patientPhone: old.patient.phone, startAt: a.newStartAt, serviceId: old.serviceId,
           providerId: old.providerId, reason: old.reason ?? undefined, rescheduledFromId: old.id,
           source: call.direction === "INBOUND" ? "AI_CALL" : "AI_OUTBOUND",

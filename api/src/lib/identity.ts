@@ -5,8 +5,9 @@ import crypto from "node:crypto";
 import { DateTime } from "luxon";
 import { config } from "../config";
 
-// Separate key derived from the master key, so a DOB hash can't be reversed with the encryption key alone
+// Separate keys derived from the master key, so a DOB/phone hash can't be reversed with the encryption key alone
 const HMAC_KEY = crypto.createHmac("sha256", Buffer.from(config.encryptionKey, "hex")).update("dob-hmac-v1").digest();
+const PHONE_HMAC_KEY = crypto.createHmac("sha256", Buffer.from(config.encryptionKey, "hex")).update("phone-hmac-v1").digest();
 
 /** Normalize a date of birth to YYYY-MM-DD, or null if it isn't a plausible DOB. */
 export function normalizeDob(input: string | null | undefined): string | null {
@@ -28,6 +29,17 @@ export function dobHash(dob: string): string {
   return crypto.createHmac("sha256", HMAC_KEY).update(dob).digest("hex");
 }
 
+export function phoneHash(clinicId: string, phone: string): string {
+  return crypto.createHmac("sha256", PHONE_HMAC_KEY).update(`${clinicId}:${phone}`).digest("hex");
+}
+
+export function hashesEqual(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+
 const norm = (s: string | null | undefined) =>
   (s ?? "").normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z]/g, "");
 
@@ -37,4 +49,5 @@ export function sameName(a: string | null | undefined, b: string | null | undefi
   return !!x && x === y;
 }
 
-export const MAX_VERIFY_ATTEMPTS = 3;
+export const MAX_VERIFY_ATTEMPTS = 5;
+export const VERIFY_LOCK_MINUTES = 30;

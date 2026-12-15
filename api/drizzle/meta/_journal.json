@@ -71,6 +71,13 @@
       "when": 1797316285142,
       "tag": "0009_webhook_nonces",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797316445035,
+      "tag": "0010_patients_phone_nonunique_and_verify_attempts",
+      "breakpoints": true
     }
   ]
 }

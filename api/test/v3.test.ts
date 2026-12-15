@@ -178,10 +178,12 @@ test("Starter plan: no automated no-show calls; Pro: extra numbers route to the 
   assert.equal(s.status, 200);
   assert.equal(s.json.clinic.name, "Big Dental");
 
-  // Canceled billing turns the AI line off
+  // Canceled billing turns the AI line off (200 available:false for graceful fallback)
   await db.update(schema.clinics).set({ billingStatus: "CANCELED" }).where(eq(schema.clinics.id, pro.id));
   const off = await internal("/calls/start", { direction: "INBOUND", from: `+1210561${rnd()}`, to: extra });
-  assert.equal(off.status, 404);
+  assert.equal(off.status, 200);
+  assert.equal(off.json.available, false);
+  assert.equal(off.json.reason, "BILLING");
 });
 
 test("usage: minutes per month, overage, manual billing period close", async () => {

@@ -222,12 +222,13 @@ export const patients = pgTable("patients", {
   dobEnc: text("dob_enc"),
   insuranceEnc: text("insurance_enc"), // "Carrier / member name" as the caller said it
   pmsPatNum: integer("pms_pat_num"),
+  guarantorId: text("guarantor_id"),
   lastVisitAt: timestamp("last_visit_at", { withTimezone: true }), // set when a visit is marked "came", or imported
   recallLastAt: timestamp("recall_last_at", { withTimezone: true }), // last recall call/text, so we don't repeat too soon
   notesEnc: text("notes_enc"),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}, (t) => [uniqueIndex("patients_clinic_phone").on(t.clinicId, t.phone)]);
+}, (t) => [index("patients_clinic_phone_idx").on(t.clinicId, t.phone)]);
 
 export const appointments = pgTable("appointments", {
   id: id(),
@@ -378,6 +379,19 @@ export const webhookNonces = pgTable("webhook_nonces", {
   nonce: text("nonce").primaryKey(),
   at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
 });
+
+export const verifyAttempts = pgTable("verify_attempts", {
+  id: id(),
+  clinicId: text("clinic_id").notNull().references(() => clinics.id),
+  phoneHash: text("phone_hash").notNull(),
+  patientId: text("patient_id").references(() => patients.id),
+  callId: text("call_id").references(() => calls.id),
+  ok: boolean("ok").notNull(),
+  at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("verify_attempts_phone_at").on(t.clinicId, t.phoneHash, t.at),
+  index("verify_attempts_patient_at").on(t.patientId, t.at),
+]);
 
 export const auditLogs = pgTable("audit_logs", {
   id: id(),

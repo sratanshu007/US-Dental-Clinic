@@ -153,7 +153,7 @@ clinicRouter.post("/appointments", ah(async (req, res) => {
   if (b.dateOfBirth && !normalizeDob(b.dateOfBirth)) throw badRequest("Invalid date of birth");
   const phone = normalizeUsPhone(b.phone);
   if (!phone) throw badRequest("Invalid phone number");
-  const appt = await bookAppointment({ ...b, clinicId, patientPhone: phone, source: "STAFF" });
+  const { appointment: appt } = await bookAppointment({ ...b, clinicId, patientPhone: phone, source: "STAFF" });
   await audit(req, { action: "CREATE_APPOINTMENT", entity: "appointment", entityId: appt.id, clinicId });
   res.status(201).json(appt);
 }));
@@ -166,7 +166,7 @@ clinicRouter.post("/appointments/:id/reschedule", ah(async (req, res) => {
     with: { patient: true },
   });
   if (!old) throw notFound();
-  const appt = await bookAppointment({
+  const { appointment: appt } = await bookAppointment({
     clinicId, patientPhone: old.patient.phone, startAt, serviceId: old.serviceId, providerId: old.providerId,
     reason: old.reason ?? undefined, source: "STAFF", rescheduledFromId: old.id,
   });

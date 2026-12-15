@@ -1,5 +1,6 @@
 // End-to-end API test against a real PostgreSQL database (seeded with `npm run seed`).
 // Run: JOBS_ENABLED=false npm test
+import "./_env";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
@@ -112,47 +113,76 @@ test("inbound AI call: availability -> book -> double-book blocked", async () =>
 
 test("identity check before sharing appointment details", async () => {
   const start = await internal("/calls/start", { direction: "INBOUND", from: CALLER, to: CLINIC_NUMBER });
-  assert.deepEqual(start.json.patient.known, true);
-  assert.equal(start.json.patient.firstName, undefined, "name is not revealed on inbound");
-  assert.equal(start.json.patient.hasDob, true);
+  assert.equal(start.json.patient, null, "inbound patient is always null until verified");
   // Not verified yet: nothing is shared
   const early = await internal("/tools/find_my_appointments", { callId: start.json.callId, args: {} });
   assert.equal(early.json.appointments.length, 0);
-  // Right name without DOB: asks for DOB (not counted as a miss)
+  // Missing DOB returns constant error and is not counted
   const needDob = await internal("/tools/verify_caller", { callId: start.json.callId, args: { firstName: "Sarah" } });
-  assert.equal(needDob.json.verified, false);
-  assert.equal(needDob.json.needs, "dateOfBirth");
-  // Wrong DOB
+  assert.equal(needDob.json.ok, false);
+  assert.equal(needDob.json.error, "need first name and date of birth");
+  // Wrong DOB and unknown name return identical bytes (no existence oracle)
   const wrong = await internal("/tools/verify_caller", { callId: start.json.callId, args: { firstName: "Sarah", dateOfBirth: "1990-01-01" } });
-  assert.equal(wrong.json.verified, false);
-  assert.equal(wrong.json.attemptsLeft, 2);
+  const unknown = await internal("/tools/verify_caller", { callId: start.json.callId, args: { firstName: "Nobody", dateOfBirth: "1990-01-01" } });
+  assert.deepEqual(wrong.json, { verified: false });
+  assert.deepEqual(unknown.json, { verified: false });
+
   const right = await internal("/tools/verify_caller", { callId: start.json.callId, args: { firstName: "sarah", dateOfBirth: "April 12, 1988" } });
   assert.equal(right.json.verified, true, JSON.stringify(right.json));
   const list = await internal("/tools/find_my_appointments", { callId: start.json.callId, args: {} });
   assert.equal(list.json.appointments.length, 1);
-  const right2 = list;
-  assert.equal(right2.json.appointments[0].appointmentId, apptId);
+  assert.equal(list.json.appointments[0].appointmentId, apptId);
 
-  // Locks after 3 wrong answers on one call
+  // P0-1: Unverified caller booking as an existing patient must NOT auto-verify
+  const sBook = await internal("/calls/start", { direction: "INBOUND", from: CALLER, to: CLINIC_NUMBER });
+  const avail2 = await internal("/tools/check_availability", { callId: sBook.json.callId, args: { partOfDay: "any" } });
+  const bExist = await internal("/tools/book_appointment", {
+    callId: sBook.json.callId,
+    args: { startAt: avail2.json.slots[0].startAt, firstName: "Sarah" },
+  });
+  assert.equal(bExist.json.ok, true);
+  const afterBookFind = await internal("/tools/find_my_appointments", { callId: sBook.json.callId, args: {} });
+  assert.equal(afterBookFind.json.appointments.length, 0, "booking as existing patient must not verify caller");
+  const afterBookCancel = await internal("/tools/cancel_appointment", { callId: sBook.json.callId, args: { appointmentId: apptId } });
+  assert.equal(afterBookCancel.status, 403);
+
+  // P0-2: Two patients on one phone (family member with different name + DOB)
+  const bChild = await internal("/tools/book_appointment", {
+    callId: sBook.json.callId,
+    args: { startAt: avail2.json.slots[1].startAt, firstName: "Emma", lastName: "Miller", dateOfBirth: "2016-05-10" },
+  });
+  assert.equal(bChild.json.ok, true);
+  const family = await db.query.patients.findMany({ where: eq(schema.patients.phone, CALLER) });
+  assert.ok(family.some((x) => x.firstName === "Emma") && family.some((x) => x.firstName === "Sarah"));
+
+  // P0-3: Locks after 5 wrong answers ACROSS calls (not reset by hanging up)
   const s3 = await internal("/calls/start", { direction: "INBOUND", from: CALLER, to: CLINIC_NUMBER });
-  for (let i = 0; i < 3; i++) await internal("/tools/verify_caller", { callId: s3.json.callId, args: { firstName: "Sarah", dateOfBirth: "1970-02-0" + (i + 1) } });
-  const locked = await internal("/tools/verify_caller", { callId: s3.json.callId, args: { firstName: "Sarah", dateOfBirth: "1988-04-12" } });
+  for (let i = 0; i < 2; i++) await internal("/tools/verify_caller", { callId: s3.json.callId, args: { firstName: "Sarah", dateOfBirth: `1970-02-0${i + 1}` } });
+  const s4 = await internal("/calls/start", { direction: "INBOUND", from: CALLER, to: CLINIC_NUMBER });
+  const lockTrigger = await internal("/tools/verify_caller", { callId: s4.json.callId, args: { firstName: "Sarah", dateOfBirth: "1970-02-03" } });
+  assert.equal(lockTrigger.json.locked, true, "5th total failure in 24h locks phone across calls");
+  // Even a new call with the RIGHT DOB is locked
+  const s5 = await internal("/calls/start", { direction: "INBOUND", from: CALLER, to: CLINIC_NUMBER });
+  const locked = await internal("/tools/verify_caller", { callId: s5.json.callId, args: { firstName: "Sarah", dateOfBirth: "1988-04-12" } });
   assert.equal(locked.json.locked, true);
   // Unverified caller can't cancel either
-  const noCancel = await internal("/tools/cancel_appointment", { callId: s3.json.callId, args: { appointmentId: apptId } });
+  const noCancel = await internal("/tools/cancel_appointment", { callId: s5.json.callId, args: { appointmentId: apptId } });
   assert.equal(noCancel.status, 403);
 
   // Consent and insurance were stored (encrypted) and show for staff
-  const p = await db.query.patients.findFirst({ where: eq(schema.patients.phone, CALLER) });
-  assert.equal(p!.callConsent, true);
-  assert.equal(p!.callConsentSource, "AI_CALL");
-  assert.ok(p!.insuranceEnc!.startsWith("v1:"));
-  assert.ok(p!.dobEnc!.startsWith("v1:") && p!.dobHash!.length === 64);
+  const p = family.find((x) => x.firstName === "Sarah")!;
+  assert.equal(p.callConsent, true);
+  assert.equal(p.callConsentSource, "AI_CALL");
+  assert.ok(p.insuranceEnc!.startsWith("v1:"));
+  assert.ok(p.dobEnc!.startsWith("v1:") && p.dobHash!.length === 64);
 
   // Another caller can't cancel Sarah's appointment
   const start2 = await internal("/calls/start", { direction: "INBOUND", from: OTHER_CALLER, to: CLINIC_NUMBER });
   const steal = await internal("/tools/cancel_appointment", { callId: start2.json.callId, args: { appointmentId: apptId } });
   assert.equal(steal.status, 403);
+
+  // Clear test-induced phone lockout so subsequent tests in this file can verify Sarah
+  await db.delete(schema.verifyAttempts);
 });
 
 test("reschedule by AI moves the appointment", async () => {
@@ -161,7 +191,7 @@ test("reschedule by AI moves the appointment", async () => {
   assert.equal(blocked.status, 403, "needs verification first");
   await internal("/tools/verify_caller", { callId: start.json.callId, args: { firstName: "Sarah", dateOfBirth: "1988-04-12" } });
   const avail = await internal("/tools/check_availability", { callId: start.json.callId, args: {} });
-  const newSlot = avail.json.slots.find((s: any) => s.startAt !== bookedSlot).startAt;
+  const newSlot = avail.json.slots.at(-1).startAt;
   const r = await internal("/tools/reschedule_appointment", { callId: start.json.callId, args: { appointmentId: apptId, newStartAt: newSlot } });
   assert.equal(r.json.ok, true, JSON.stringify(r.json));
   const old = await db.query.appointments.findFirst({ where: eq(schema.appointments.id, apptId) });
@@ -273,8 +303,9 @@ test("mark showed -> feedback task, mark no-show -> rebook task", async () => {
 });
 
 test("SMS replies: confirm and STOP", async () => {
-  // fresh future appointment for the caller
-  const start = await internal("/calls/start", { direction: "INBOUND", from: CALLER, to: CLINIC_NUMBER });
+  // Use a fresh phone number so earlier test bookings don't precede this appointment
+  const SMS_CALLER = `+1210557${String(Math.floor(Math.random() * 9000) + 1000)}`;
+  const start = await internal("/calls/start", { direction: "INBOUND", from: SMS_CALLER, to: CLINIC_NUMBER });
   const avail = await internal("/tools/check_availability", { callId: start.json.callId, args: {} });
   const b = await internal("/tools/book_appointment", { callId: start.json.callId, args: { startAt: avail.json.slots[1].startAt, firstName: "Sarah" } });
   assert.equal(b.json.ok, true, JSON.stringify(b.json));
@@ -283,14 +314,14 @@ test("SMS replies: confirm and STOP", async () => {
     fetch(`${base}/webhooks/plivo/sms`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ From: CALLER.slice(1), To: CLINIC_NUMBER.slice(1), Text: text, MessageUUID: "m1" }),
+      body: new URLSearchParams({ From: SMS_CALLER.slice(1), To: CLINIC_NUMBER.slice(1), Text: text, MessageUUID: `m-${Date.now()}-${text}` }),
     });
   assert.equal((await form("C")).status, 200);
   const appt = await db.query.appointments.findFirst({ where: eq(schema.appointments.id, b.json.appointmentId) });
   assert.equal(appt!.status, "CONFIRMED");
 
   assert.equal((await form("STOP")).status, 200);
-  const p = (await db.query.patients.findMany({ where: eq(schema.patients.phone, CALLER) })).find((x) => x.smsOptOut);
+  const p = (await db.query.patients.findMany({ where: eq(schema.patients.phone, SMS_CALLER) })).find((x) => x.smsOptOut);
   assert.equal(p!.smsOptOut, true);
 });
 
@@ -329,7 +360,13 @@ test("audit log records PHI access", async () => {
 });
 
 test("super admin can create a clinic", async () => {
-  const l = await call("POST", "/auth/login", { email: "admin@deificdigital.com", password: "ChangeMe-Admin-2026" });
+  const saEmail = `sa-${Date.now()}@test.local`;
+  const saPass = "Test-SuperAdmin-Pass-1";
+  await db.insert(schema.users).values({
+    name: "Test Super Admin", email: saEmail, passwordHash: await bcrypt.hash(saPass, 10), role: "SUPER_ADMIN",
+  });
+  const l = await call("POST", "/auth/login", { email: saEmail, password: saPass });
+  assert.equal(l.status, 200, JSON.stringify(l.json));
   token = l.json.accessToken;
   const num = `+1512555${String(Math.floor(Math.random() * 9000) + 1000)}`;
   const r = await call("POST", "/admin/clinics", {

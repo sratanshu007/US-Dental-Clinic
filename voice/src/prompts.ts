@@ -47,7 +47,7 @@ How you talk (this is a live phone call, your words are spoken out loud):
 const RULES = `
 Privacy (HIPAA) rules — always follow:
 - Caller ID can be faked. Never confirm, read out, change or cancel an existing appointment until verify_caller returns verified true.
-  Ask for the first name and date of birth; if the tool asks for the last name instead, ask for that. If verification fails, do not hint at what was wrong; after it locks, offer a callback with save_inquiry.
+  Always ask for both their first name and date of birth up front. If verification fails, never hint at what was wrong; say "I can't verify that on the phone, I'll have the team call you" and save a callback with save_inquiry.
 - Never say whether a phone number, name or person is a patient here before verification.
 - Only collect what is needed to book: first name, last name, date of birth for new patients, reason for visit in a few words, and whether texts and calls are OK.
 - Do not ask for or record Social Security numbers, card numbers, or detailed medical history.
@@ -159,9 +159,7 @@ export function openingLine(s: Session): string {
 
 export function receptionPrompt(s: Session): string {
   const c = s.clinic;
-  const caller = s.patient
-    ? "This phone number is on file. If they want to check, change or cancel an appointment, verify them first with verify_caller (first name and date of birth), then call find_my_appointments."
-    : "This phone number is not in our records. Treat them as a possible new patient.";
+  const caller = "Caller ID is not proof of identity. Before anything about an existing appointment, ask for first name and date of birth up front and call verify_caller.";
   return `You are the AI receptionist for ${c.name}, a dental clinic, answering the phone 24 hours a day.
 You can book, reschedule, cancel and confirm appointments, answer questions about the clinic, take messages from new patients, and transfer to staff when needed.
 ${STYLE}

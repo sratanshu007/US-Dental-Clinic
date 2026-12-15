@@ -4,7 +4,7 @@ import { db, schema } from "../db";
 import type { Appointment, Clinic, Patient } from "../db/schema";
 import { encrypt } from "../lib/crypto";
 import { badRequest, HttpError, notFound } from "../lib/http";
-import { dobHash, normalizeDob, sameName } from "../lib/identity";
+import { dobHash, hashesEqual, normalizeDob, sameName } from "../lib/identity";
 import { nextCallingTime, openWindows, speakable } from "../lib/time";
 import { notifyClinic } from "./notify";
 import { sendSms } from "./sms";
@@ -335,14 +335,76 @@ export async function findNextSlots(opts: {
   return out;
 }
 
+export type PatientLookup =
+  | { kind: "match"; patient: Patient }
+  | { kind: "ambiguous"; candidates: Patient[] }
+  | { kind: "none" };
+
+export type PatientData = Partial<Pick<Patient, "firstName" | "lastName" | "email" | "smsConsent" | "callConsent">> & {
+  dateOfBirth?: string;
+  insurance?: string;
+  consentSource?: string;
+};
+
+export async function findPatientForPhone(
+  clinicId: string,
+  phone: string,
+  opts: { firstName?: string; lastName?: string; dobHash?: string | null } = {},
+  q: Q = db,
+): Promise<PatientLookup> {
+  const candidates = await q.query.patients.findMany({
+    where: and(eq(schema.patients.clinicId, clinicId), eq(schema.patients.phone, phone)),
+    orderBy: (p, { asc }) => [asc(p.createdAt)],
+  });
+  if (!candidates.length) return { kind: "none" };
+  if (!opts.firstName && !opts.dobHash) return { kind: "ambiguous", candidates };
+
+  let matches = candidates;
+  if (opts.dobHash) {
+    matches = matches.filter((c) => hashesEqual(c.dobHash, opts.dobHash));
+    if (opts.firstName) {
+      const byName = matches.filter((c) => sameName(c.firstName, opts.firstName));
+      if (byName.length) matches = byName;
+    }
+  } else if (opts.firstName) {
+    matches = matches.filter((c) => sameName(c.firstName, opts.firstName));
+    if (opts.lastName && matches.length > 1) {
+      const byLast = matches.filter((c) => sameName(c.lastName, opts.lastName));
+      if (byLast.length) matches = byLast;
+    }
+  }
+
+  if (matches.length === 1) return { kind: "match", patient: matches[0] };
+  if (matches.length > 1) return { kind: "ambiguous", candidates: matches };
+  return { kind: "none" };
+}
+
+export async function createPatient(
+  clinicId: string,
+  phone: string,
+  data: PatientData = {},
+  q: Q = db,
+): Promise<Patient> {
+  await q.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${clinicId}:${phone}`}, 0))`);
+  const { dateOfBirth, insurance, consentSource, ...plain } = data;
+  const dob = normalizeDob(dateOfBirth);
+  const extra: Partial<Patient> = {};
+  if (dob) { extra.dobHash = dobHash(dob); extra.dobEnc = encrypt(dob); }
+  if (insurance) extra.insuranceEnc = encrypt(insurance.slice(0, 200));
+  if (plain.callConsent === true) {
+    extra.callConsentAt = new Date();
+    extra.callConsentSource = consentSource ?? "STAFF";
+    extra.callOptOut = false;
+  }
+  const clean = { ...Object.fromEntries(Object.entries(plain).filter(([, v]) => v !== undefined && v !== null && v !== "")), ...extra };
+  const [p] = await q.insert(schema.patients).values({ clinicId, phone, ...clean }).returning();
+  return p;
+}
+
 export async function upsertPatient(
   clinicId: string,
   phone: string,
-  data: Partial<Pick<Patient, "firstName" | "lastName" | "email" | "smsConsent" | "callConsent">> & {
-    dateOfBirth?: string;
-    insurance?: string;
-    consentSource?: string;
-  } = {},
+  data: PatientData = {},
   q: Q = db,
 ): Promise<Patient> {
   const candidates = await q.query.patients.findMany({
@@ -411,10 +473,17 @@ export interface BookInput {
   dateOfBirth?: string;
   insurance?: string;
   rescheduledFromId?: string;
+  allowEditExisting?: boolean;
+}
+
+export interface BookResult {
+  appointment: Appointment;
+  patientId: string;
+  patientCreated: boolean;
 }
 
 /** Book a slot. Serialized per clinic with an advisory lock so two callers can't take the same slot. */
-export async function bookAppointment(input: BookInput): Promise<Appointment> {
+export async function bookAppointment(input: BookInput): Promise<BookResult> {
   const clinic = await getClinic(input.clinicId);
   const start = DateTime.fromISO(input.startAt);
   if (!start.isValid) throw badRequest("Invalid startAt");
@@ -432,19 +501,29 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
     const slot = free.find((s) => Date.parse(s.startAt) === start.toMillis());
     if (!slot) throw new HttpError(409, "That time is no longer available");
 
-    const patient = input.patientId
-      ? (await tx.query.patients.findFirst({ where: and(eq(schema.patients.id, input.patientId), eq(schema.patients.clinicId, clinic.id)) })) ??
-        (await upsertPatient(clinic.id, input.patientPhone, {
-          firstName: input.firstName,
-          lastName: input.lastName,
-          email: input.email,
-          smsConsent: input.smsConsent,
-          callConsent: input.callConsent,
-          dateOfBirth: input.dateOfBirth,
-          insurance: input.insurance,
-          consentSource: input.source,
-        }, tx))
-      : await upsertPatient(clinic.id, input.patientPhone, {
+    const dob = normalizeDob(input.dateOfBirth);
+    const targetDobHash = dob ? dobHash(dob) : null;
+    let patient: Patient | undefined;
+    let patientCreated = false;
+    if (input.patientId) {
+      patient = await tx.query.patients.findFirst({
+        where: and(eq(schema.patients.id, input.patientId), eq(schema.patients.clinicId, clinic.id)),
+      });
+    }
+    if (!patient) {
+      const lookup = await findPatientForPhone(
+        clinic.id,
+        input.patientPhone,
+        { firstName: input.firstName, lastName: input.lastName, dobHash: targetDobHash },
+        tx,
+      );
+      if (lookup.kind === "ambiguous") {
+        throw badRequest("Ask for the last name and date of birth to tell the people on this number apart.");
+      }
+      if (lookup.kind === "match") {
+        patient = lookup.patient;
+      } else {
+        patient = await createPatient(clinic.id, input.patientPhone, {
           firstName: input.firstName,
           lastName: input.lastName,
           email: input.email,
@@ -454,6 +533,28 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
           insurance: input.insurance,
           consentSource: input.source,
         }, tx);
+        patientCreated = true;
+      }
+    }
+    if (!patientCreated && input.allowEditExisting !== false) {
+      const patch: Partial<Patient> = {};
+      if (input.firstName && !patient.firstName) patch.firstName = input.firstName;
+      if (input.lastName && !patient.lastName) patch.lastName = input.lastName;
+      if (input.email && !patient.email) patch.email = input.email;
+      if (input.smsConsent !== undefined && !patient.smsConsent) patch.smsConsent = input.smsConsent;
+      if (input.callConsent === true && !patient.callConsent) {
+        patch.callConsent = true;
+        patch.callConsentAt = new Date();
+        patch.callConsentSource = input.source;
+        patch.callOptOut = false;
+      }
+      if (dob && !patient.dobHash) { patch.dobHash = targetDobHash!; patch.dobEnc = encrypt(dob); }
+      if (input.insurance) patch.insuranceEnc = encrypt(input.insurance.slice(0, 200));
+      if (Object.keys(patch).length) {
+        const [updated] = await tx.update(schema.patients).set(patch).where(eq(schema.patients.id, patient.id)).returning();
+        patient = updated;
+      }
+    }
 
     if (input.rescheduledFromId) {
       await tx
@@ -477,7 +578,7 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
         rescheduledFromId: input.rescheduledFromId,
       })
       .returning();
-    return { created, patient };
+    return { created, patient, patientCreated };
   });
 
   const when = speakable(appt.created.startAt, clinic.timezone);
@@ -492,7 +593,7 @@ export async function bookAppointment(input: BookInput): Promise<Appointment> {
   }
   await sendSms(clinic, appt.patient, await bookedText(clinic, appt.patient, appt.created), "BOOKED");
   queuePmsPush(clinic, appt.created.id, input.rescheduledFromId);
-  return appt.created;
+  return { appointment: appt.created, patientId: appt.patient.id, patientCreated: appt.patientCreated };
 }
 
 export async function cancelOpenTasks(appointmentId: string, tx: Pick<typeof db, "update"> = db) {
