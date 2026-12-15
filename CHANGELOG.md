@@ -1,5 +1,12 @@
 # Changelog
 
+## v6.2 (Unreleased — Master Prompt v2 Hardening)
+
+- **Phase 1 (Voice lifecycle & webhook trust)**: PHI-free LLM error logs (`voice/src/llm.ts`), greeting disclosure fix (`M-1`), `webhook_nonces` replay protection & rate limits (`X-1`, `M-6`), constructor-attached STT/TTS listeners + STT auto-reconnect + `SIGTERM` drain + `/plivo/fallback-xml` (`P0-4`, `P0-5`).
+- **Phase 2 (Identity & shared phones)**: Non-unique `patients_clinic_phone_idx` (`M-0`), no auto-verify on booking existing patient (`P0-1`), `findPatientForPhone` / `createPatient` (`P0-2`), strict First Name + DOB with `verify_attempts` 24h cross-call lockout (`P0-3`), neutral `/calls/start` & updated prompt/tool schemas (`M-3`).
+- **Phase 3 (Tools, jobs, scheduling & normalization)**: Sequential tool calls + `finish_reason` + `LLM_TOKEN_PARAM` (`P0-6`, `M-5`), `tasks.ts` single-writer + dispatch timeout (`P0-7`), atomic `FOR UPDATE SKIP LOCKED` reminder outbox (`P0-8`), SMS idempotency & no ghost patients (`X-2`, `X-3`), job advisory locks (`X-4`), year rollover + `after/before/time` + per-date managed slots + duplicate guard + post-commit `try/catch` (`S-1..S-11`), `normalizeDob` / NANP `normalizeUsPhone` / Unicode `sameName` (`N-1..N-3`).
+- **Phase 4 (US compliance & humanlike voice)**: 08:00–21:00 calling window clamp (`C-1`), `consent_events` (`C-2/3`), `CANCEL` opt-out (`C-4`), `phone_optouts` across all patients on phone (`C-5`), neutral outbound opener + `verify_caller` (`C-7`), after-hours transfer guard (`C-10`), emergency 911 guard (`C-11`), `SentenceSplitter` abbreviations (`P1-2`), `toSpeech` (`P1-9`), `BACKCHANNEL` question guard (`P1-5`), synchronous barge-in history (`P1-6`), removed `[System:]` user injection (`P1-7`).
+
 ## v6.1 — 2026-12-07 (clinic admin mobile app)
 
 - New tabs: **Today · Calls · Patients · Alerts · More**. Daily report and CRM open from More.
