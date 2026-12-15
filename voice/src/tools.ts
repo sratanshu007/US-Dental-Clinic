@@ -14,11 +14,11 @@ const str = (description?: string) => (description ? { type: "string", descripti
 export const TOOLS = {
   check_availability: def("check_availability",
     "Find open appointment times. Call with no date to get the next available times, or with a date (YYYY-MM-DD) for that day.", {
-      date: str("Day in YYYY-MM-DD (clinic local). Omit for the soonest openings."),
-      partOfDay: { type: "string", enum: ["morning", "afternoon", "evening", "any"], description: "Caller's preference." },
-      serviceId: str("serviceId from the services list, if known."),
-      providerId: str("providerId if the caller asked for a specific dentist."),
-    }),
+    date: str("Day in YYYY-MM-DD (clinic local). Omit for the soonest openings."),
+    partOfDay: { type: "string", enum: ["morning", "afternoon", "evening", "any"], description: "Caller's preference." },
+    serviceId: str("serviceId from the services list, if known."),
+    providerId: str("providerId if the caller asked for a specific dentist."),
+  }),
   book_appointment: def("book_appointment", "Book an appointment after the caller clearly confirmed the day and time.", {
     startAt: str("Exact startAt value returned by check_availability."),
     firstName: str(), lastName: str(), serviceId: str(), providerId: str(),

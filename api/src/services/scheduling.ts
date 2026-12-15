@@ -140,7 +140,7 @@ export async function getAvailability(opts: {
 
       const freeProvider = providers.length
         ? providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt))) ??
-          providers[takenCount % providers.length]
+        providers[takenCount % providers.length]
         : null;
       slots.push({
         startAt: start.toISOString(),
@@ -285,7 +285,7 @@ export async function findNextSlots(opts: {
         if (rel.length >= cs.capacity) continue;
         const freeProvider = providers.length
           ? providers.find((p) => !booked.some((a) => (a.providerId === p.id || a.providerId === null) && overlaps(start, end, a.startAt, a.endAt))) ??
-            providers[rel.length % providers.length]
+          providers[rel.length % providers.length]
           : null;
         dayFree.push({ startAt: start.toISOString(), endAt: end.toISOString(), label: speakable(start, tz), providerId: freeProvider?.id ?? null, providerName: freeProvider?.name ?? null });
       }

@@ -328,7 +328,7 @@ export class CallSession {
     this.userBuf = "";
     if (this.toolRunning) {
       this.heldUser.push(text);
-      cachedAudio(STILL_HERE, this.voice).then((a) => this.playAudio(a)).catch(() => {});
+      cachedAudio(STILL_HERE, this.voice).then((a) => this.playAudio(a)).catch(() => { });
       return;
     }
     if (this.responding) this.interrupt();
@@ -374,7 +374,7 @@ export class CallSession {
       this.thinkTimer = setTimeout(() => {
         if (this.firstAudioLogged || ctrl.signal.aborted || this.finished) return;
         const text = THINKING[this.thinkTurn++ % THINKING.length];
-        cachedAudio(text, this.voice).then((a) => { if (!this.firstAudioLogged && !ctrl.signal.aborted) this.playAudio(a); }).catch(() => {});
+        cachedAudio(text, this.voice).then((a) => { if (!this.firstAudioLogged && !ctrl.signal.aborted) this.playAudio(a); }).catch(() => { });
       }, config.deepgram.thinkingAckMs);
     }
     const run = this.generate(ctrl.signal)
@@ -398,7 +398,7 @@ export class CallSession {
         }
         // Never leave the caller in silence: say a short line and let them repeat.
         this.messages.push({ role: "assistant", content: TROUBLE });
-        cachedAudio(TROUBLE, this.voice).then((a) => this.playAudio(a)).catch(() => {});
+        cachedAudio(TROUBLE, this.voice).then((a) => this.playAudio(a)).catch(() => { });
       })
       .finally(() => {
         if (this.responding === run) this.responding = null;
@@ -478,6 +478,14 @@ export class CallSession {
 
       this.messages.push({ role: "assistant", content: fullText || null, ...(calls.length ? { tool_calls: calls } : {}) });
       if (!calls.length) {
+        // If the LLM said "let me check / one sec" without calling a tool, nudge via system role (excluded from transcript) so it calls the tool now
+        const stalledChecking = round === 0 &&
+          /\b(let me check|one sec|just a moment|still checking|checking (our|for|the) (availability|available|schedule|slots|openings))\b/i.test(fullText) &&
+          !/\b\d{1,2}(:\d{2})?\s?(am|pm)\b/i.test(fullText);
+        if (stalledChecking && this.session.purpose !== "FEEDBACK") {
+          this.messages.push({ role: "system", content: "You must call check_availability right now instead of saying you are checking. Call it immediately." });
+          continue;
+        }
         this.lastAiEndedWithQuestion = fullText.trim().endsWith("?");
         const lastUser = [...this.messages].reverse().find((m) => m.role === "user");
         const userText = typeof lastUser?.content === "string" ? lastUser.content : "";
@@ -560,7 +568,7 @@ export class CallSession {
   private async transferAfterSpeech(number: string) {
     // Let the "connecting you now" line be generated and played
     await new Promise((r) => setTimeout(r, 300));
-    if (this.responding) await this.responding.catch(() => {});
+    if (this.responding) await this.responding.catch(() => { });
     await this.waitPlayed();
     const token = crypto.randomBytes(16).toString("hex");
     TRANSFER_TARGETS.set(token, {

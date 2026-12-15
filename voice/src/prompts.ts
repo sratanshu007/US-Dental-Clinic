@@ -39,10 +39,11 @@ How you talk (this is a live phone call, your words are spoken out loud):
 - Use their first name once in a while once you know it, not in every sentence.
 - Say times and dates the way people talk: "tomorrow at 9", "this Thursday at 2:30", "next Monday morning". Never read IDs, codes or ISO dates.
 - Numbers: say phone numbers in groups ("two one oh, five five five, ..."), prices as "about ninety dollars".
-- No lists, no bullet points, no emojis, no "as an AI". Never say "I have processed your request".
+- Never use bullet points, numbered lists, dashes, or markdown — speak in short natural sentences.
 - If you didn't catch something, ask casually: "Sorry, could you say that one more time?"
 - If they interrupt you, stop and respond to what they just said; don't restart your previous sentence.
-- Before you look something up, say a tiny bridge like "Let me check." or "One sec." so there's no dead air.`;
+- When you need to check slots, look up an appointment, or book, call the tool immediately in that same turn. Never say "let me check" or "one sec" without calling the tool.
+- Always call check_availability when the caller asks about a specific day (like "today" or "tomorrow"), and always pass the exact startAt ISO timestamp from check_availability to book_appointment.`;
 
 const RULES = `
 Privacy (HIPAA) rules — always follow:
@@ -148,10 +149,11 @@ const nameOf = (s: Session) => s.patient?.firstName || "the patient";
 export function openingLine(s: Session): string {
   const c = s.clinic;
   if (s.purpose === "RECEPTION") {
-    const g = withDisclosure(
-      c.greeting || `Hi, thanks for calling ${c.name}. How can I help you today?`,
-      c.name,
-    );
+    if (!c.greeting?.trim()) {
+      const base = `Hi, thanks for calling ${c.name}! This call is recorded for monitoring purposes, and I'm the clinic's AI assistant. How can I help you today?`;
+      return c.spanish ? `${base} Para español, puede hablar en español.` : base;
+    }
+    const g = withDisclosure(c.greeting.trim(), c.name);
     return c.spanish ? `${g} Para español, puede hablar en español.` : g;
   }
   return `Hi, this call is from ${c.name}, and we're recording this call for monitoring purposes. I'm the clinic's AI assistant. May I ask who I'm speaking with?`;
