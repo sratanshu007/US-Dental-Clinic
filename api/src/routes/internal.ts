@@ -13,7 +13,7 @@ import { dobHash, hashesEqual, MAX_VERIFY_ATTEMPTS, normalizeDob, phoneHash, sam
 import { alert } from "../lib/alerts";
 import { ah, badRequest, HttpError, notFound } from "../lib/http";
 import { formatUsPhone, normalizeUsPhone } from "../lib/phone";
-import { speakable } from "../lib/time";
+import { openWindows, speakable } from "../lib/time";
 import { requireInternalKey } from "../middleware/auth";
 import { addTask, createLead, logActivity, openLeadForPhone, setStage } from "../services/crm";
 import { notifyClinic } from "../services/notify";
@@ -509,14 +509,26 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
     }
 
     case "opt_out_calls": {
-      // "Stop calling me" / "take me off your list" — honored immediately for automated calls (TCPA).
-      const target = call.patientId ?? (phone
-        ? (await db.query.patients.findFirst({ where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, phone)) }))?.id
-        : undefined);
-      if (target) {
-        await db.update(schema.patients).set({ callOptOut: true, callConsent: false }).where(eq(schema.patients.id, target));
-        await db.update(schema.outboundTasks).set({ status: "CANCELLED", lastError: "patient opted out of calls" })
-          .where(and(eq(schema.outboundTasks.patientId, target), eq(schema.outboundTasks.status, "PENDING"), eq(schema.outboundTasks.channel, "CALL")));
+      // "Stop calling me" / "take me off your list" — honored across ALL patients on this phone (C-5).
+      const optPhone = phone ?? (call.patientId
+        ? (await db.query.patients.findFirst({ where: eq(schema.patients.id, call.patientId), columns: { phone: true } }))?.phone ?? null
+        : null);
+      if (optPhone) {
+        await db.update(schema.patients).set({ callOptOut: true, callConsent: false })
+          .where(and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, optPhone)));
+        await db.insert(schema.phoneOptouts).values({ clinicId: clinic.id, phone: optPhone, channel: "CALL" }).onConflictDoNothing();
+        const phonePatients = await db.query.patients.findMany({
+          where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, optPhone)),
+          columns: { id: true },
+        });
+        const ids = phonePatients.map((x) => x.id);
+        if (ids.length) {
+          await db.update(schema.outboundTasks).set({ status: "CANCELLED", lastError: "phone opted out of calls" })
+            .where(and(inArray(schema.outboundTasks.patientId, ids), eq(schema.outboundTasks.status, "PENDING"), eq(schema.outboundTasks.channel, "CALL")));
+        }
+        await db.insert(schema.consentEvents).values({
+          clinicId: clinic.id, patientId: call.patientId, phone: optPhone, channel: "CALL", action: "REVOKE", source: "AI_CALL", callId: call.id,
+        });
       }
       await log("CALL_OPT_OUT");
       return res.json({ ok: true });
@@ -602,6 +614,12 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
 
     case "transfer_requested": {
       const a = z.object({ reason: z.string().max(200).optional() }).parse(args);
+      const nowLocal = DateTime.now().setZone(tz);
+      const wins = openWindows(clinic.businessHours, nowLocal.toISODate()!, tz);
+      const isOpen = wins.some(([s, e]) => nowLocal >= s && nowLocal < e);
+      if (!isOpen) {
+        return res.json({ ok: false, closed: true, transferNumber: null, message: "The office is currently closed. Apologize and offer to take a message with save_inquiry." });
+      }
       await setOutcome(call.id, "TRANSFERRED");
       await notifyClinic(clinic.id, "TRANSFER", "Call transferred to staff", "The AI is transferring a caller to your line now.");
       await log("TRANSFER");

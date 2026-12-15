@@ -34,6 +34,15 @@ const query = (voice: string = config.deepgram.voice) => new URLSearchParams({
   model: voice, encoding: "mulaw", sample_rate: "8000", mip_opt_out: "true",
 });
 
+/** Normalize times/abbreviations into natural spoken text before TTS (P1-9). */
+export function toSpeech(text: string): string {
+  return text
+    .replace(/\b(\d{1,2}):00\s*([ap])\.?m\.?/gi, (_, h, ap) => `${h} ${ap.toUpperCase()} M`)
+    .replace(/\b(\d{1,2}):(\d{2})\s*([ap])\.?m\.?/gi, (_, h, m, ap) => `${h} ${m} ${ap.toUpperCase()} M`)
+    .replace(/\ba\.m\./gi, "A M")
+    .replace(/\bp\.m\./gi, "P M");
+}
+
 /** One-shot synthesis over HTTPS (used for cached phrases and as a fallback). */
 export async function* speak(text: string, signal: AbortSignal, voice: string = config.deepgram.voice): AsyncGenerator<Buffer> {
   const q = query(voice);
@@ -41,7 +50,7 @@ export async function* speak(text: string, signal: AbortSignal, voice: string = 
   const r = await fetch(`${ttsApiEndpoint(voice)}?${q}`, {
     method: "POST",
     headers: { Authorization: `Token ${config.deepgram.apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text: toSpeech(text) }),
     signal,
   });
   if (!r.ok || !r.body) throw new Error(`Deepgram TTS failed (${r.status})`);

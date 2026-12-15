@@ -1,3 +1,4 @@
+import { and, eq } from "drizzle-orm";
 import { config } from "../config";
 import { db, schema } from "../db";
 import type { Clinic, Patient } from "../db/schema";
@@ -25,6 +26,16 @@ export async function sendSms(
 ): Promise<{ sent: boolean; reason?: string }> {
   if (!clinic.smsEnabled) return { sent: false, reason: "SMS disabled for clinic" };
   if (patient.smsOptOut && purpose !== "OPT_OUT") return { sent: false, reason: "Patient opted out" };
+  if (purpose !== "OPT_OUT") {
+    const phoneOptOut = await db.query.phoneOptouts.findFirst({
+      where: and(
+        eq(schema.phoneOptouts.clinicId, clinic.id),
+        eq(schema.phoneOptouts.phone, patient.phone),
+        eq(schema.phoneOptouts.channel, "SMS"),
+      ),
+    });
+    if (phoneOptOut) return { sent: false, reason: "Patient opted out" };
+  }
   if (!opts.skipConsentCheck && !patient.smsConsent) return { sent: false, reason: "No SMS consent" };
 
   const body = purpose === "OPT_OUT" || purpose === "REPLY" ? text : text + OPT_OUT_FOOTER;

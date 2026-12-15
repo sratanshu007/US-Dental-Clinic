@@ -72,6 +72,8 @@ export class CallSession {
   private firstAudioLogged = true;
   private latencies: number[] = [];
   private thinkTimer: NodeJS.Timeout | null = null;
+  private lastAiEndedWithQuestion = false;
+  private activeSpoken: string[] = [];
   // While a lookup (check_availability, book_appointment...) is running, a "hello?" from the caller must not
   // cancel it: we answer "I'm here" and add what they said after the lookup result.
   private toolRunning = false;
@@ -103,7 +105,8 @@ export class CallSession {
       if (text) {
         this.cancelPendingCommit();
         const t = text.trim();
-        if (this.isAiTalking() && !this.userBuf && BACKCHANNEL.test(t)) return; // "okay" while AI talks: just listening
+        // P1-5: don't swallow "yes/yeah/sure" when the AI just asked a question
+        if (this.isAiTalking() && !this.userBuf && !this.lastAiEndedWithQuestion && BACKCHANNEL.test(t)) return;
         if (this.isAiTalking()) this.interrupt();
         this.userBuf = `${this.userBuf} ${t}`.trim();
       }
@@ -329,6 +332,16 @@ export class CallSession {
       return;
     }
     if (this.responding) this.interrupt();
+    // C-11: deterministic emergency keyword guard in code
+    if (/\b(can'?t breathe|trouble breathing|won'?t stop bleeding|uncontrolled bleeding|swelling.*(eye|throat|neck)|major trauma)\b/i.test(text)) {
+      this.messages.push({ role: "user", content: text });
+      const msg = "If this is a life-threatening emergency, please hang up and dial 911 right away.";
+      this.messages.push({ role: "assistant", content: msg });
+      this.endRequested = true;
+      log.warn("emergency keyword guard triggered", { callId: this.callId });
+      this.speakFallback(msg, () => void this.hangup());
+      return;
+    }
     this.messages.push({ role: "user", content: text });
     this.turnEndedAt = Date.now();
     this.firstAudioLogged = false;
@@ -340,6 +353,11 @@ export class CallSession {
     if (this.endRequested || this.transferring) return; // let the goodbye / transfer line finish
     if (this.toolRunning) { this.tts.clear(); this.clearAudio(); return; } // stop the filler, keep the lookup going
     if (!this.abort && !this.speaking) return;
+    // P1-6: push partial assistant text synchronously BEFORE commitUserTurn appends the new user message
+    if (this.activeSpoken.length) {
+      this.messages.push({ role: "assistant", content: `${this.activeSpoken.join(" ")} …` });
+      this.activeSpoken = [];
+    }
     this.abort?.abort();
     this.abort = null;
     this.tts.clear();
@@ -431,6 +449,7 @@ export class CallSession {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       const splitter = new SentenceSplitter();
       const spoken: string[] = [];
+      this.activeSpoken = spoken;
       let calls: ToolCall[] = [];
       let fullText = "";
       let finishReason: string | undefined;
@@ -440,13 +459,13 @@ export class CallSession {
           else { calls = ev.toolCalls; fullText = ev.text; finishReason = ev.finishReason; }
         }
       } catch (e) {
+        this.activeSpoken = [];
         if (signal.aborted) {
-          // Keep roughly what the caller heard so the AI knows it was cut off
-          if (spoken.length) this.messages.push({ role: "assistant", content: `${spoken.join(" ")} …` });
           return;
         }
         throw e;
       }
+      this.activeSpoken = [];
       nextMaxTokens = undefined;
       if (finishReason === "length" && calls.length && !retriedLength) {
         retriedLength = true;
@@ -459,16 +478,7 @@ export class CallSession {
 
       this.messages.push({ role: "assistant", content: fullText || null, ...(calls.length ? { tool_calls: calls } : {}) });
       if (!calls.length) {
-        // Safety net 1: if the LLM said "let me check..." without calling check_availability, fetch slots now and continue the turn
-        const stalledChecking = round === 0 &&
-          /\b(let me check|one sec|just a moment|still checking|checking (our|for|the) (availability|available|schedule|slots|openings))\b/i.test(fullText) &&
-          !/\b\d{1,2}(:\d{2})?\s?(am|pm)\b/i.test(fullText);
-        if (stalledChecking && this.session.purpose !== "FEEDBACK") {
-          const r = await api.tool("check_availability", this.session.callId, {});
-          this.messages.push({ role: "user", content: `[System: check_availability returned: ${JSON.stringify(r)}. Tell the caller 2-3 available times right now without saying "one sec" again.]` });
-          continue;
-        }
-        // Safety net 2: if the AI just said a closing goodbye after the caller finished, hang up even if the LLM omitted end_call
+        this.lastAiEndedWithQuestion = fullText.trim().endsWith("?");
         const lastUser = [...this.messages].reverse().find((m) => m.role === "user");
         const userText = typeof lastUser?.content === "string" ? lastUser.content : "";
         const aiSaidBye = /\b(goodbye|bye|have a (great|good|wonderful) (day|evening|weekend)|take care)[.!]?\s*$/i.test(fullText.trim());
@@ -476,6 +486,7 @@ export class CallSession {
         if (aiSaidBye && userDone) this.endRequested = true;
         break;
       }
+      this.lastAiEndedWithQuestion = false;
 
       // Dead air while we look something up feels robotic: say a quick bridge if the AI didn't already.
       const lookup = calls.find((c) => API_TOOLS.has(c.function.name as ToolName) && c.function.name !== "opt_out_calls");

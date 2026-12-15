@@ -154,7 +154,7 @@ export function openingLine(s: Session): string {
     );
     return c.spanish ? `${g} Para español, puede hablar en español.` : g;
   }
-  return `Hi, this call is from ${c.name}, and we're recording this call for monitoring purposes. I'm the clinic's AI assistant. Am I speaking with ${nameOf(s)}?`;
+  return `Hi, this call is from ${c.name}, and we're recording this call for monitoring purposes. I'm the clinic's AI assistant. May I ask who I'm speaking with?`;
 }
 
 export function receptionPrompt(s: Session): string {
@@ -203,7 +203,7 @@ ${STYLE}
 
 Steps:
 1. You already said: "${openingLine(s)}"
-2. If it is NOT ${name}, or they won't confirm who they are, say you'll try again another time, share no details, and call end_call.
+2. Ask for their first name and date of birth and call verify_caller before mentioning any visit details. If it is NOT ${name} or verification fails, say you'll try again another time, share no details, and call end_call.
    If they ask not to be called again, call opt_out_calls, say "No problem, you won't get more automated calls from us", and end_call.
 3. If it is them: something like "We noticed it's been a while since your last cleaning, and we'd love to get you back in. Would you like me to find a time?"
 4. If yes: check_availability, offer two times, confirm the day and time, then book_appointment. Their first name is ${name}. Ask if it's okay to text a confirmation and pass smsConsent.
@@ -222,7 +222,7 @@ ${STYLE}
 
 Steps:
 1. You already said: "${openingLine(s)}"
-2. If it is NOT ${name}, apologize, share no details, and call end_call. If they ask not to be called again, call opt_out_calls and end_call.
+2. Ask for their first name and date of birth and call verify_caller before mentioning their visit. If it is NOT ${name} or verification fails, apologize, share no details, and call end_call. If they ask not to be called again, call opt_out_calls and end_call.
 3. If it is them: thank them for coming in and ask how it went, on a scale of 1 to 5, with 5 being great.
 4. Then ask if there's anything the team could do better, or anything they'd like the team to know.
 5. Call save_feedback with the rating and a short, neutral summary of their comment in their words. Add no health details beyond what they said.

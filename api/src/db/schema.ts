@@ -406,6 +406,27 @@ export const jobRuns = pgTable("job_runs", {
   error: text("error"),
 });
 
+export const consentEvents = pgTable("consent_events", {
+  id: id(),
+  clinicId: text("clinic_id").notNull().references(() => clinics.id),
+  patientId: text("patient_id").references(() => patients.id),
+  phone: text("phone").notNull(),
+  channel: text("channel").notNull(), // SMS | CALL
+  action: text("action").notNull(), // GRANT | REVOKE
+  source: text("source").notNull(), // AI_CALL | SMS_STOP | SMS_START | STAFF | FORM
+  textShown: text("text_shown"),
+  callId: text("call_id").references(() => calls.id),
+  at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [index("consent_events_phone_at").on(t.clinicId, t.phone, t.at)]);
+
+export const phoneOptouts = pgTable("phone_optouts", {
+  id: id(),
+  clinicId: text("clinic_id").notNull().references(() => clinics.id),
+  phone: text("phone").notNull(),
+  channel: text("channel").notNull(), // SMS | CALL
+  at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [uniqueIndex("phone_optouts_uq").on(t.clinicId, t.phone, t.channel)]);
+
 export const auditLogs = pgTable("audit_logs", {
   id: id(),
   userId: text("user_id"),

@@ -34,3 +34,10 @@ test("N-3: sameName preserves Unicode letters and ignores punctuation/accents", 
   assert.equal(sameName("José", "Jose"), true);
   assert.equal(sameName("Jon", "John"), false);
 });
+
+import { clampCallingWindow } from "../src/lib/time";
+
+test("C-1: clampCallingWindow restricts clinic calling hours to 08:00-21:00 legal envelope", () => {
+  assert.deepEqual(clampCallingWindow("06:00", "23:00"), { start: "08:00", end: "21:00" });
+  assert.deepEqual(clampCallingWindow("09:00", "18:00"), { start: "09:00", end: "18:00" });
+});

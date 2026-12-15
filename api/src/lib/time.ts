@@ -18,16 +18,28 @@ export function openWindows(hours: BusinessHours, dateISO: string, tz: string): 
   return windows.map(([a, b]) => [day.set(parseHHMM(a)), day.set(parseHHMM(b))]);
 }
 
+/** Clamp calling hours to the conservative 08:00-21:00 legal envelope (C-1). */
+export function clampCallingWindow(start: string, end: string): { start: string; end: string } {
+  const s = parseHHMM(start);
+  const e = parseHHMM(end);
+  const sMin = Math.max(8 * 60, Math.min(20 * 60, s.hour * 60 + s.minute));
+  const eMin = Math.max(sMin + 30, Math.min(21 * 60, e.hour * 60 + e.minute));
+  const fmt = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+  return { start: fmt(sMin), end: fmt(eMin) };
+}
+
 export function isWithinLocalWindow(now: DateTime, start: string, end: string): boolean {
-  const s = now.set({ ...parseHHMM(start), second: 0, millisecond: 0 });
-  const e = now.set({ ...parseHHMM(end), second: 0, millisecond: 0 });
+  const clamped = clampCallingWindow(start, end);
+  const s = now.set({ ...parseHHMM(clamped.start), second: 0, millisecond: 0 });
+  const e = now.set({ ...parseHHMM(clamped.end), second: 0, millisecond: 0 });
   return now >= s && now < e;
 }
 
-/** Next moment (>= from) that falls inside the clinic's outbound calling window. */
+/** Next moment (>= from) that falls inside the clinic's clamped outbound calling window. */
 export function nextCallingTime(from: DateTime, start: string, end: string): DateTime {
   if (isWithinLocalWindow(from, start, end)) return from;
-  const todayStart = from.set({ ...parseHHMM(start), second: 0, millisecond: 0 });
+  const clamped = clampCallingWindow(start, end);
+  const todayStart = from.set({ ...parseHHMM(clamped.start), second: 0, millisecond: 0 });
   return from < todayStart ? todayStart : todayStart.plus({ days: 1 });
 }
 

@@ -108,12 +108,10 @@ export async function summarize(transcript: string): Promise<string | null> {
 }
 
 /**
- * Split streamed text into speakable pieces as soon as each is complete. The first piece of a reply may
- * end at a comma (once it's long enough), so the caller hears the start of the answer sooner.
+ * Split streamed text into complete speakable sentences, preserving abbreviations (a.m., Dr., No., etc.) and decimals.
  */
 export class SentenceSplitter {
   private buf = "";
-  private emitted = 0;
   push(delta: string): string[] {
     this.buf += delta;
     const out: string[] = [];
@@ -121,21 +119,15 @@ export class SentenceSplitter {
     let last = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(this.buf))) {
-      const candidate = this.buf.slice(last, m.index + 1).trim();
-      if (/\b(Dr|Mr|Mrs|Ms|St|Jr|Sr)\.$/.test(candidate) || candidate.length < 8) continue;
+      const idx = m.index;
+      // Don't split decimals (e.g. 99.5) or multi-dot abbreviations (e.g. a.m., p.m.)
+      if (m[1] === "." && idx > 0 && /\d/.test(this.buf[idx - 1]) && /\d/.test(this.buf[idx + m[0].length] ?? "")) continue;
+      const candidate = this.buf.slice(last, idx + 1).trim();
+      if (/\b(Dr|Mr|Mrs|Ms|St|Ave|Blvd|No|Jr|Sr|a\.m|p\.m|etc)\.$|[ap]\.m\.$/i.test(candidate) || candidate.length < 8) continue;
       out.push(candidate);
-      last = m.index + m[0].length;
+      last = idx + m[0].length;
     }
     this.buf = this.buf.slice(last);
-    // Early first clause: "Sure, let me check that for you, " -> speak "Sure, let me check that for you,"
-    if (this.emitted === 0 && out.length === 0) {
-      const c = this.buf.search(/[,;:—–]\s/);
-      if (c >= 24) {
-        out.push(this.buf.slice(0, c + 1).trim());
-        this.buf = this.buf.slice(c + 2);
-      }
-    }
-    this.emitted += out.length;
     return out;
   }
   flush(): string | null {

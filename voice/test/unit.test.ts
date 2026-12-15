@@ -21,7 +21,7 @@ test("every greeting says who's calling, that it's recorded for monitoring, and 
   assert.equal(withDisclosure(own, "Smile Dental"), own);
   const out = openingLine({ purpose: "NO_SHOW_REBOOK", clinic: { name: "Smile Dental" }, patient: { firstName: "Ana" } } as any);
   assert.match(out, /^Hi, this call is from Smile Dental, and we're recording this call for monitoring purposes\./);
-  assert.match(out, /Am I speaking with Ana\?$/);
+  assert.match(out, /May I ask who I'm speaking with\?$/);
 });
 
 test("tools per call type", async () => {
@@ -102,7 +102,32 @@ test("v6: recall calls use the recall prompt, confirm identity first and mention
   assert.match(p, /due for a checkup/);
   assert.match(p, /9 months/);
   assert.match(p, /opt_out_calls/);
-  assert.match(openingLine(s), /Am I speaking with Ana\?/);
+  assert.match(openingLine(s), /May I ask who I'm speaking with\?/);
+  assert.doesNotMatch(openingLine(s), /Ana/, "C-7: neutral outbound opener never leaks patient name before verification");
+});
+
+test("P1-2 & P1-9: SentenceSplitter preserves abbreviations/decimals and toSpeech formats times", async () => {
+  const { SentenceSplitter } = await import("../src/llm");
+  const { toSpeech } = await import("../src/tts");
+  const sp = new SentenceSplitter();
+  const out = [
+    ...sp.push("See you at 9 a.m. in the morning with Dr. Patel at No. 5 Main Street. "),
+    ...sp.push("Your copay is 99.50 dollars."),
+  ];
+  const tail = sp.flush();
+  if (tail) out.push(tail);
+  assert.equal(out.length, 2);
+  assert.equal(out[0], "See you at 9 a.m. in the morning with Dr. Patel at No. 5 Main Street.");
+  assert.equal(out[1], "Your copay is 99.50 dollars.");
+  assert.equal(toSpeech("9:00 AM and 2:30 p.m."), "9 A M and 2 30 P M");
+});
+
+test("C-7: outbound calls include verify_caller tool", async () => {
+  const { toolsFor } = await import("../src/tools");
+  for (const purpose of ["NO_SHOW_REBOOK", "RECALL", "FEEDBACK"]) {
+    const names = toolsFor(purpose, false).map((t) => t.function.name);
+    assert.ok(names.includes("verify_caller"), `${purpose} should include verify_caller`);
+  }
 });
 
 test("M-1: default openingLine includes full disclosure (clinic name, recording, AI assistant)", async () => {

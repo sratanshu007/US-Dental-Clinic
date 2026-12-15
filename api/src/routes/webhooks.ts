@@ -34,7 +34,7 @@ async function verifyPlivo(req: Request): Promise<boolean> {
   return !!inserted; // false = replayed nonce -> caller returns 200 with no side effects
 }
 
-const STOP_WORDS = ["STOP", "STOPALL", "UNSUBSCRIBE", "END", "QUIT", "OPTOUT", "REVOKE"];
+const STOP_WORDS = ["STOP", "STOPALL", "UNSUBSCRIBE", "END", "QUIT", "OPTOUT", "REVOKE", "CANCEL"];
 const CANCEL_WORDS = ["CANCEL", "CANCEL APPOINTMENT", "CANCEL MY APPOINTMENT"];
 const START_WORDS = ["START", "UNSTOP", "YES START", "SUBSCRIBE"];
 const CONFIRM_WORDS = ["C", "CONFIRM", "CONFIRMED", "YES", "Y"];
@@ -62,15 +62,40 @@ webhookRouter.post("/plivo/sms", ah(async (req, res) => {
   const word = text.toUpperCase().replace(/[^A-Z0-9 ]/g, "").trim();
 
   if (STOP_WORDS.includes(word)) {
-    await db.update(schema.patients).set({ smsOptOut: true }).where(eq(schema.patients.id, patient.id));
+    // C-5: opt out ALL patients sharing this phone within the clinic, and stop automated calls too
+    await db.update(schema.patients).set({ smsOptOut: true, callOptOut: true, callConsent: false })
+      .where(and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, from)));
+    await db.insert(schema.phoneOptouts).values([
+      { clinicId: clinic.id, phone: from, channel: "SMS" },
+      { clinicId: clinic.id, phone: from, channel: "CALL" },
+    ]).onConflictDoNothing();
+    const phonePatients = await db.query.patients.findMany({
+      where: and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, from)),
+      columns: { id: true },
+    });
+    const ids = phonePatients.map((x) => x.id);
+    if (ids.length) {
+      await db.update(schema.outboundTasks).set({ status: "CANCELLED", lastError: "phone opted out via SMS STOP" })
+        .where(and(inArray(schema.outboundTasks.patientId, ids), eq(schema.outboundTasks.status, "PENDING")));
+    }
+    await db.insert(schema.consentEvents).values({
+      clinicId: clinic.id, patientId: patient.id, phone: from, channel: "SMS", action: "REVOKE", source: "SMS_STOP", textShown: text,
+    });
     await audit(null, { action: "SMS_OPT_OUT", entity: "patient", entityId: patient.id, clinicId: clinic.id }, "plivo");
     await sendSms(clinic, { ...patient, smsOptOut: true }, `${clinic.name}: you're unsubscribed and won't get more texts. Reply START to resubscribe.`, "OPT_OUT", { skipConsentCheck: true });
     return res.status(200).send("ok");
   }
   if (START_WORDS.includes(word)) {
-    const [p] = await db.update(schema.patients).set({ smsOptOut: false, smsConsent: true }).where(eq(schema.patients.id, patient.id)).returning();
+    await db.delete(schema.phoneOptouts).where(and(
+      eq(schema.phoneOptouts.clinicId, clinic.id), eq(schema.phoneOptouts.phone, from), eq(schema.phoneOptouts.channel, "SMS"),
+    ));
+    const [p] = await db.update(schema.patients).set({ smsOptOut: false, smsConsent: true })
+      .where(and(eq(schema.patients.clinicId, clinic.id), eq(schema.patients.phone, from))).returning();
+    await db.insert(schema.consentEvents).values({
+      clinicId: clinic.id, patientId: patient.id, phone: from, channel: "SMS", action: "GRANT", source: "SMS_START", textShown: text,
+    });
     await audit(null, { action: "SMS_OPT_IN", entity: "patient", entityId: patient.id, clinicId: clinic.id }, "plivo");
-    await sendSms(clinic, p, `${clinic.name}: you're subscribed to appointment texts again.`, "REPLY");
+    await sendSms(clinic, p ?? patient, `${clinic.name}: you're subscribed to appointment texts again.`, "REPLY");
     return res.status(200).send("ok");
   }
   if (word === "HELP" || word === "INFO") {

@@ -66,9 +66,9 @@ export function toolsFor(purpose: string, canTransfer: boolean): ToolDef[] {
     extra = ["verify_caller", "find_my_appointments", "save_date_of_birth", "reschedule_appointment", "cancel_appointment", "confirm_appointment", "save_inquiry"];
     if (canTransfer) extra.push("transfer_to_staff");
   } else if (purpose === "FEEDBACK") {
-    extra = ["save_feedback", "save_inquiry"];
+    extra = ["verify_caller", "save_feedback", "save_inquiry"];
   } else {
-    extra = ["save_inquiry"];
+    extra = ["verify_caller", "save_inquiry"];
   }
   return [...common, ...extra].map((n) => TOOLS[n]);
 }
