@@ -10,7 +10,7 @@ import express, { type Request, type Response } from "express";
 import { WebSocketServer, type WebSocket } from "ws";
 import * as api from "./apiClient";
 import { CallSession, type CallInfo, TRANSFER_TARGETS } from "./call";
-import { config } from "./config";
+import { config, enforceVoiceProductionSecurity } from "./config";
 import { log } from "./log";
 import { warmFillers } from "./tts";
 import * as plivo from "./plivo";
@@ -19,6 +19,8 @@ interface Pending extends CallInfo { at: number; token: string }
 const PENDING = new Map<string, Pending>(); // CallUUID -> info + one-time WS token
 const CONNECTED_TASKS = new Set<string>();
 const ACTIVE = new Set<CallSession>();
+const NONCES = new Map<string, number>();
+let draining = false;
 
 const app = express();
 app.disable("x-powered-by");
@@ -52,6 +54,7 @@ function gc() {
   for (const [k, v] of PENDING) if (v.at < cutoff) PENDING.delete(k);
   for (const [k, v] of TRANSFER_TARGETS) if (v.at < cutoff) TRANSFER_TARGETS.delete(k);
   for (const [k, v] of hits) if (v.reset < Date.now()) hits.delete(k);
+  for (const [k, at] of NONCES) if (at < cutoff) NONCES.delete(k);
 }
 setInterval(gc, 60_000).unref();
 
@@ -73,9 +76,26 @@ function wsUrl(callUuid: string, token: string) {
 
 const xml = (res: Response, body: string) => res.type("application/xml").send(body);
 
+function isReplay(req: Request): boolean {
+  const nonce = str(req.headers["x-plivo-signature-v3-nonce"]);
+  if (!nonce) return false;
+  if (NONCES.has(nonce)) return true;
+  NONCES.set(nonce, Date.now());
+  return false;
+}
+
+const FALLBACK_MSG = "Thanks for calling. We can't take your call right now. If this is a dental emergency, hang up and dial 911; otherwise please call back during office hours.";
+
+function fallbackXmlBody(to?: string | null): string {
+  if (to && /^\+1\d{10}$/.test(to)) return plivo.dialXml(to);
+  return plivo.hangupXml(FALLBACK_MSG);
+}
+
 // Patient calls the clinic number -> stream call audio to our WebSocket
-app.all("/plivo/answer", rateLimit(120), (req, res) => {
+app.all("/plivo/answer", rateLimit(120), async (req, res) => {
   if (!verified(req)) return void res.status(401).send("Bad signature");
+  if (isReplay(req)) return void res.status(200).send("ok");
+  if (draining) return void xml(res, fallbackXmlBody(null));
   const p = params(req);
   const callUuid = str(p.CallUUID);
   if (!callUuid) return void res.status(400).send("Missing CallUUID");
@@ -84,9 +104,22 @@ app.all("/plivo/answer", rateLimit(120), (req, res) => {
   // Fetch the clinic + caller session now, while Plivo is still connecting the audio
   info.session = api.startCall("INBOUND", info.from, info.to, callUuid, null);
   info.session.catch(() => {});
+  const early = await Promise.race([
+    info.session.catch(() => null),
+    new Promise<null>((r) => setTimeout(() => r(null), 1500)),
+  ]);
+  if (early && "available" in early && early.available === false) {
+    return void xml(res, fallbackXmlBody(early.fallbackTransfer));
+  }
   PENDING.set(callUuid, info);
   log.info("inbound call", { callUuid });
   xml(res, plivo.streamXml(wsUrl(callUuid, token)));
+});
+
+app.all("/plivo/fallback-xml", rateLimit(60), (req, res) => {
+  if (!verified(req)) return void res.status(401).send("Bad signature");
+  const to = str(req.query.to);
+  xml(res, fallbackXmlBody(to || null));
 });
 
 // Patient picked up our outbound call
@@ -163,6 +196,7 @@ app.get("/health", (_req, res) => res.json({ ok: true }));
 
 app.get("/ready", async (_req, res) => {
   const checks = {
+    not_draining: !draining,
     deepgram_key: !!config.deepgram.apiKey,
     llm_key: !!config.llm.apiKey,
     plivo_keys: !!(config.plivo.authId && config.plivo.authToken),
@@ -213,14 +247,41 @@ function onMedia(ws: WebSocket, callUuid: string, info: Pending) {
 }
 
 if (require.main === module) {
+  enforceVoiceProductionSecurity();
+  let crashCount = 0;
+  let crashWindowStart = Date.now();
+  const onFatal = (kind: string, err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    log.error(kind, { err: msg });
+    const now = Date.now();
+    if (now - crashWindowStart > 60_000) { crashWindowStart = now; crashCount = 0; }
+    if (++crashCount > 5) {
+      draining = true;
+      log.error("too many uncaught errors, exiting");
+      setTimeout(() => process.exit(1), 500).unref();
+    }
+  };
+  process.on("unhandledRejection", (e) => onFatal("unhandledRejection", e));
+  process.on("uncaughtException", (e) => onFatal("uncaughtException", e));
+
   server.listen(config.port, () => {
     log.info(`voice agent listening on :${config.port}`, { env: config.env, llm: config.llm.provider, model: config.llm.model });
     warmFillers(); // "let me check…" phrases ready before the first call
   });
   const stop = () => {
-    log.info("shutting down: finishing active calls");
+    if (draining) return;
+    draining = true;
+    log.info("shutting down: draining active calls", { activeCalls: ACTIVE.size });
     server.close();
-    setTimeout(() => process.exit(0), 5000).unref();
+    const deadline = Date.now() + config.shutdownGraceMs;
+    const poll = setInterval(() => {
+      if (ACTIVE.size === 0 || Date.now() >= deadline) {
+        clearInterval(poll);
+        log.info("shutdown complete", { remainingCalls: ACTIVE.size });
+        process.exit(0);
+      }
+    }, 250);
+    poll.unref();
   };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);

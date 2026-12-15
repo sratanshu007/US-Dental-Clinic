@@ -17,14 +17,21 @@ import { sendSms } from "../services/sms";
 
 export const webhookRouter = Router();
 
-function verifyPlivo(req: Request) {
-  if (config.dryRun) return; // local dev without Plivo credentials
+async function verifyPlivo(req: Request): Promise<boolean> {
+  const allowBypass =
+    process.env.ALLOW_UNSIGNED_WEBHOOKS === "true" &&
+    config.env !== "production" &&
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(config.publicApiUrl);
+  if (allowBypass) return true;
+  if (!config.plivo.authToken) throw new HttpError(401, "Plivo auth token not configured");
   const sig = req.headers["x-plivo-signature-v3"] as string | undefined;
   const nonce = req.headers["x-plivo-signature-v3-nonce"] as string | undefined;
   if (!sig || !nonce) throw new HttpError(401, "Missing Plivo signature");
   const url = `${config.publicApiUrl}${req.originalUrl}`;
   const ok = validateV3Signature(req.method, url, nonce, config.plivo.authToken, sig, (req.body ?? {}) as Record<string, string>);
   if (!ok) throw new HttpError(401, "Bad Plivo signature");
+  const [inserted] = await db.insert(schema.webhookNonces).values({ nonce }).onConflictDoNothing().returning({ nonce: schema.webhookNonces.nonce });
+  return !!inserted; // false = replayed nonce -> caller returns 200 with no side effects
 }
 
 const STOP_WORDS = ["STOP", "STOPALL", "UNSUBSCRIBE", "END", "QUIT", "OPTOUT", "REVOKE"];
@@ -34,7 +41,7 @@ const CONFIRM_WORDS = ["C", "CONFIRM", "CONFIRMED", "YES", "Y"];
 const RESCHEDULE_WORDS = ["R", "RESCHEDULE", "CHANGE"];
 
 webhookRouter.post("/plivo/sms", ah(async (req, res) => {
-  verifyPlivo(req);
+  if (!(await verifyPlivo(req))) return res.status(200).send("ok");
   const from = normalizeUsPhone(req.body.From);
   const to = normalizeUsPhone(req.body.To);
   const text = String(req.body.Text ?? "").trim();
@@ -130,7 +137,7 @@ webhookRouter.post("/plivo/sms", ah(async (req, res) => {
 }));
 
 webhookRouter.post("/plivo/sms-status", ah(async (req, res) => {
-  verifyPlivo(req);
+  if (!(await verifyPlivo(req))) return res.status(200).send("ok");
   const id = req.body.MessageUUID as string | undefined;
   const status = req.body.Status as string | undefined;
   if (id && status) {

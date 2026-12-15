@@ -69,5 +69,20 @@ export const config = {
   },
 
   maxCallSeconds: Number(env("MAX_CALL_SECONDS", "900")),
+  shutdownGraceMs: Number(env("SHUTDOWN_GRACE_MS", "120000")),
+  allowUnsignedWebhooks: env("ALLOW_UNSIGNED_WEBHOOKS", "false").toLowerCase() === "true",
   logLevel: env("LOG_LEVEL", "info"),
 };
+
+export function enforceVoiceProductionSecurity(): void {
+  const isProdLike = config.env === "production" || config.publicUrl.startsWith("https://");
+  if (!isProdLike) return;
+  const problems: string[] = [];
+  if (!config.plivo.authId || !config.plivo.authToken) problems.push("PLIVO_AUTH_ID/PLIVO_AUTH_TOKEN required");
+  if (!config.plivo.verifySignature || config.allowUnsignedWebhooks) problems.push("Plivo webhook signature verification must be enabled");
+  if (!config.publicUrl.startsWith("https://")) problems.push("PUBLIC_URL must use https://");
+  if (config.internalApiKey.length < 32) problems.push("INTERNAL_API_KEY must be at least 32 characters");
+  if (!config.deepgram.apiKey) problems.push("DEEPGRAM_API_KEY required");
+  if (!config.llm.apiKey) problems.push("LLM API key required");
+  if (problems.length) throw new Error(`Voice production security check failed: ${problems.join("; ")}`);
+}

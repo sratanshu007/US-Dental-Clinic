@@ -98,7 +98,10 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
       const extra = await db.query.clinicNumbers.findFirst({ where: eq(schema.clinicNumbers.number, to) });
       if (extra) clinic = await db.query.clinics.findFirst({ where: eq(schema.clinics.id, extra.clinicId) });
     }
-    if (!clinic || !clinic.active || !clinic.aiEnabled || !billingAllowsService(clinic)) throw notFound("No active clinic for this number");
+    if (!clinic) return res.json({ available: false, reason: "UNKNOWN_NUMBER", fallbackTransfer: null });
+    if (!clinic.active) return res.json({ available: false, reason: "INACTIVE", fallbackTransfer: clinic.transferNumber ?? null });
+    if (!clinic.aiEnabled) return res.json({ available: false, reason: "AI_DISABLED", fallbackTransfer: clinic.transferNumber ?? null });
+    if (!billingAllowsService(clinic)) return res.json({ available: false, reason: "BILLING", fallbackTransfer: clinic.transferNumber ?? null });
     clinicId = clinic.id;
     const from = normalizeUsPhone(b.from);
     if (from) {
@@ -156,6 +159,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   await audit(null, { action: "CALL_STARTED", entity: "call", entityId: call.id, clinicId, meta: { direction: b.direction, purpose } }, AGENT);
 
   res.json({
+    available: true,
     callId: call.id,
     purpose,
     clinic: {
@@ -543,6 +547,14 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
     default:
       throw notFound(`Unknown tool ${name}`);
   }
+}));
+
+/** Save AI summary asynchronously after /calls/:id/end has already persisted transcript/outcome. */
+internalRouter.post("/calls/:id/summary", ah(async (req, res) => {
+  const b = z.object({ summary: z.string().min(1).max(2000) }).parse(req.body);
+  const [updated] = await db.update(schema.calls).set({ summaryEnc: encrypt(b.summary) }).where(eq(schema.calls.id, req.params.id)).returning({ id: schema.calls.id });
+  if (!updated) throw notFound("Call not found");
+  res.json({ ok: true });
 }));
 
 /** Call ended: store encrypted transcript + summary. */

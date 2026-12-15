@@ -13,7 +13,7 @@
 import crypto from "node:crypto";
 import WebSocket from "ws";
 import * as api from "./apiClient";
-import type { Session } from "./apiClient";
+import type { Session, SessionResponse } from "./apiClient";
 import { config } from "./config";
 import { chatStream, type Message, SentenceSplitter, summarize, type ToolCall } from "./llm";
 import { log } from "./log";
@@ -30,7 +30,7 @@ export interface CallInfo {
   to: string;
   taskId?: string;
   /** Started by the answer webhook so it's ready when audio connects */
-  session?: Promise<Session>;
+  session?: Promise<SessionResponse>;
 }
 
 /** token -> staff number, read by /plivo/transfer-xml (short-lived) */
@@ -49,6 +49,9 @@ export class CallSession {
   private messages: Message[] = [];
   private stt = new DeepgramStt();
   private tts = new TtsStream();
+  private sttAttempts = 0;
+  private sttTimer: NodeJS.Timeout | null = null;
+  private sttLang?: string;
   private voice = config.deepgram.voice; // switched to the English/Spanish voice for Spanish-enabled clinics
   private started = Date.now();
   private userBuf = "";
@@ -78,45 +81,24 @@ export class CallSession {
   private q = { turns: 0, maxReplyMs: 0, slowReplies: 0, toolFailures: 0, responseFailures: 0, slowTools: 0 };
   private thinkTurn = 0;
 
-  constructor(private ws: WebSocket, private streamId: string, private callUuid: string, private info: CallInfo) {}
-
-  async start(): Promise<void> {
-    // Open speech sockets right away, in parallel with fetching the session
-    this.stt.connect();
-    this.attachTts();
+  constructor(private ws: WebSocket, private streamId: string, private callUuid: string, private info: CallInfo) {
+    // Attach all listeners before connect() so an early socket error never crashes the process
+    this.attachStt(this.stt);
+    this.attachTts(this.tts);
     this.ws.on("message", (raw) => this.onPlivoMessage(raw.toString()));
     this.ws.on("close", () => void this.finish("caller hung up"));
+  }
 
-    try {
-      this.session = await (this.info.session ?? api.startCall(this.info.direction, this.info.from, this.info.to, this.callUuid, this.info.taskId));
-    } catch (e) {
-      log.error("could not start call session", { err: (e as Error).message });
-      this.stt.close();
-      this.tts.close();
-      this.ws.close();
-      return;
-    }
-    log.info("call started", { callId: this.session.callId, purpose: this.session.purpose, direction: this.info.direction });
-    if (this.session.clinic.spanish) {
-      // Spanish clinic (Pro): transcribe English + Spanish, and speak with a voice that handles both.
-      // The sockets opened above used the defaults; swap them before any caller audio is used.
-      this.voice = config.deepgram.spanishVoice;
-      this.tts.close();
-      this.tts = new TtsStream(this.voice);
-      this.attachTts();
-      if (config.deepgram.language !== "multi") {
-        this.stt.close();
-        this.stt = new DeepgramStt("multi");
-        this.stt.connect();
-      }
-    }
-    this.messages.push({ role: "system", content: buildPrompt(this.session) });
+  private get callId(): string | undefined {
+    return (this.session as Session | undefined)?.callId;
+  }
 
-    this.stt.on("interim", (text) => {
+  private attachStt(stt: DeepgramStt): void {
+    stt.on("interim", (text) => {
       this.cancelPendingCommit(); // still talking
       if (this.isAiTalking() && words(text) >= 2 && !BACKCHANNEL.test(text.trim())) this.interrupt();
     });
-    this.stt.on("final", (text, speechFinal) => {
+    stt.on("final", (text, speechFinal) => {
       if (text) {
         this.cancelPendingCommit();
         const t = text.trim();
@@ -126,13 +108,96 @@ export class CallSession {
       }
       if (speechFinal) this.scheduleCommit();
     });
-    this.stt.on("utteranceEnd", () => this.commitUserTurn());
-    this.stt.on("error", (e) => {
-      if (!this.finished) log.warn("stt error", { err: e.message, callId: this.session.callId });
+    stt.on("utteranceEnd", () => this.commitUserTurn());
+    stt.on("error", (e) => {
+      if (this.finished) return;
+      log.warn("stt error", { err: e.message, callId: this.callId });
+      this.scheduleSttReconnect();
     });
+    stt.on("close", () => {
+      if (!this.finished && stt === this.stt) this.scheduleSttReconnect();
+    });
+  }
+
+  private scheduleSttReconnect(): void {
+    if (this.finished || this.sttTimer) return;
+    if (this.sttAttempts >= 3) {
+      log.error("stt reconnect exhausted", { callId: this.callId });
+      this.q.responseFailures++;
+      if (this.session) {
+        this.speakFallback(TROUBLE, () => void this.transferAfterSpeech(this.session.clinic.transferNumber ?? null));
+      } else {
+        void this.hangup();
+      }
+      return;
+    }
+    const delays = [250, 500, 1000];
+    const delay = delays[this.sttAttempts] ?? 1000;
+    this.sttAttempts++;
+    this.sttTimer = setTimeout(() => {
+      this.sttTimer = null;
+      if (this.finished) return;
+      this.swapStt(this.sttLang);
+    }, delay);
+  }
+
+  private swapStt(lang?: string): void {
+    const old = this.stt;
+    const next = new DeepgramStt(lang);
+    this.attachStt(next);
+    this.stt = next;
+    old.close();
+    next.connect();
+  }
+
+  private attachTts(tts: TtsStream): void {
+    tts.on("audio", (chunk) => this.playAudio(chunk));
+    tts.on("error", (e) => log.warn("tts stream unavailable, using HTTPS", { err: e.message, callId: this.callId }));
+  }
+
+  private swapTts(voice: string): void {
+    const old = this.tts;
+    const next = new TtsStream(voice);
+    this.attachTts(next);
+    this.tts = next;
+    old.close();
+    next.connect();
+  }
+
+  async start(): Promise<void> {
+    if (this.finished) return;
+    // Open speech sockets right away, in parallel with fetching the session
+    this.stt.connect();
+    this.tts.connect();
+
+    let res: SessionResponse;
+    try {
+      res = await (this.info.session ?? api.startCall(this.info.direction, this.info.from, this.info.to, this.callUuid, this.info.taskId));
+    } catch (e) {
+      log.error("could not start call session", { err: (e as Error).message });
+      await this.transferToFallback("ERROR", null);
+      return;
+    }
+    if (this.finished) return;
+    if ("available" in res && res.available === false) {
+      await this.transferToFallback(res.reason, res.fallbackTransfer ?? null);
+      return;
+    }
+    this.session = res as Session;
+    log.info("call started", { callId: this.session.callId, purpose: this.session.purpose, direction: this.info.direction });
+    if (this.session.clinic.spanish) {
+      // Spanish clinic (Pro): transcribe English + Spanish, and speak with a voice that handles both.
+      this.voice = config.deepgram.spanishVoice;
+      this.swapTts(this.voice);
+      if (config.deepgram.language !== "multi") {
+        this.sttLang = "multi";
+        this.swapStt("multi");
+      }
+    }
+    this.messages.push({ role: "system", content: buildPrompt(this.session) });
 
     this.maxTimer = setTimeout(() => {
-      log.warn("call hit max duration", { callId: this.session.callId });
+      log.warn("call hit max duration", { callId: this.callId });
       void this.hangup();
     }, config.maxCallSeconds * 1000);
 
@@ -143,17 +208,29 @@ export class CallSession {
       this.playAudio(await cachedAudio(opening, this.voice));
       void this.waitPlayed();
     } catch (e) {
-      log.warn("greeting audio failed", { err: (e as Error).message });
+      log.warn("greeting audio failed", { err: (e as Error).message, callId: this.callId });
     }
   }
 
-  // ---------------- Plivo media stream ----------------
-
-  private attachTts() {
-    this.tts.connect();
-    this.tts.on("audio", (chunk) => this.playAudio(chunk));
-    this.tts.on("error", (e) => log.warn("tts stream unavailable, using HTTPS", { err: e.message }));
+  private async transferToFallback(reason: string, to: string | null): Promise<void> {
+    const q = new URLSearchParams({ reason });
+    if (to) q.set("to", to);
+    try {
+      await plivo.transferCall(this.callUuid, `${config.publicUrl}/plivo/fallback-xml?${q.toString()}`);
+      await this.finish(`fallback:${reason}`, false);
+    } catch (e) {
+      log.warn("fallback transfer failed", { err: (e as Error).message });
+      await this.finish(`fallback_failed:${reason}`, true);
+    }
   }
+
+  private speakFallback(text: string, after: () => void): void {
+    void cachedAudio(text, this.voice)
+      .then((buf) => { this.playAudio(buf); after(); })
+      .catch(() => after());
+  }
+
+  // ---------------- Plivo media stream ----------------
 
   private onPlivoMessage(raw: string) {
     let m: any;
@@ -487,22 +564,33 @@ export class CallSession {
   }
 
   async finish(reason: string, closeSocket = true): Promise<void> {
-    if (this.finished || !this.session) return;
+    if (this.finished) return;
     this.finished = true;
     this.cancelPendingCommit();
+    if (this.sttTimer) { clearTimeout(this.sttTimer); this.sttTimer = null; }
     if (this.maxTimer) clearTimeout(this.maxTimer);
     if (this.thinkTimer) clearTimeout(this.thinkTimer);
     this.abort?.abort();
     this.stt.close();
     this.tts.close();
     if (closeSocket) try { this.ws.close(); } catch { /* ignore */ }
+    if (!(this.session as Session | undefined)) {
+      log.info("call ended before session", { reason, callUuid: this.callUuid });
+      return;
+    }
     const transcript = this.transcript();
-    const summary = await summarize(transcript);
-    await api.endCall(this.session.callId, transcript, summary, Math.round((Date.now() - this.started) / 1000), this.q);
+    const durationSec = Math.round((Date.now() - this.started) / 1000);
+    // Persist transcript and duration immediately before summarizing (safe across SIGTERM)
+    await api.endCall(this.session.callId, transcript, null, durationSec, this.q);
     // Recording: only if the clinic keeps recordings, and only real calls (a second or more of audio)
     if (this.session.clinic.recordCalls !== false && this.recorder.seconds >= 1) {
       await api.uploadRecording(this.session.callId, this.recorder.toWav());
     }
+    const summary = await Promise.race([
+      summarize(transcript),
+      new Promise<null>((r) => setTimeout(() => r(null), 8_000)),
+    ]);
+    await api.saveSummary(this.session.callId, summary);
     log.info("call ended", { callId: this.session.callId, reason, avgReplyMs: this.avgLatencyMs });
   }
 }

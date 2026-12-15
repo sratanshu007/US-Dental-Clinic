@@ -65,9 +65,11 @@ export function createApp() {
   app.use(express.json({ limit: "1mb" }));
   app.use(express.urlencoded({ extended: false })); // Plivo webhooks are form-encoded
 
-  // Webhooks + internal: server-to-server, no CORS
-  app.use("/webhooks", webhookRouter);
-  app.use("/internal", internalRouter);
+  // Webhooks + internal: server-to-server, no CORS (rate-limited)
+  const webhookLimiter = rateLimit({ windowMs: 60_000, limit: Number(process.env.WEBHOOK_RATE_LIMIT ?? 300), standardHeaders: true, legacyHeaders: false });
+  const internalLimiter = rateLimit({ windowMs: 60_000, limit: Number(process.env.INTERNAL_RATE_LIMIT ?? 1200), standardHeaders: true, legacyHeaders: false });
+  app.use("/webhooks", webhookLimiter, webhookRouter);
+  app.use("/internal", internalLimiter, internalRouter);
   // Public secure-link pages for patients (no login; token + check question)
   app.use("/p", patientRouter);
 

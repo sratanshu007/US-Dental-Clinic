@@ -104,3 +104,52 @@ test("v6: recall calls use the recall prompt, confirm identity first and mention
   assert.match(p, /opt_out_calls/);
   assert.match(openingLine(s), /Am I speaking with Ana\?/);
 });
+
+test("M-1: default openingLine includes full disclosure (clinic name, recording, AI assistant)", async () => {
+  const { openingLine } = await import("../src/prompts");
+  const s: any = {
+    callId: "c4", purpose: "RECEPTION", patient: null, services: [], providers: [],
+    clinic: { name: "Smile Studio", businessHours: {}, nowLocal: "Monday", todayISO: "2026-12-07" },
+  };
+  const line = openingLine(s);
+  assert.match(line, /Smile Studio/);
+  assert.match(line, /record/i);
+  assert.match(line, /AI assistant/i);
+
+  // Custom greeting missing clinic name still gets disclosure
+  s.clinic.greeting = "Hello! I'm the AI assistant and this call is recorded.";
+  assert.match(openingLine(s), /This call is from Smile Studio/);
+});
+
+test("P0-4: CallSession attaches STT error listener in constructor before connect", async () => {
+  const { CallSession } = await import("../src/call");
+  const { EventEmitter } = await import("node:events");
+  const fakeWs: any = new EventEmitter();
+  fakeWs.send = () => {};
+  fakeWs.close = () => {};
+  const cs = new CallSession(fakeWs, "stream-1", "uuid-1", {
+    direction: "INBOUND",
+    from: "+13125550100",
+    to: "+13125550101",
+    session: new Promise(() => {}), // never resolves
+  });
+  // Emitting error on internal stt before start() must NOT throw unhandled 'error' event
+  assert.doesNotThrow(() => {
+    (cs as any).stt.emit("error", new Error("early stt failure"));
+  });
+  await cs.finish("test cleanup", false);
+});
+
+test("X-1: enforceVoiceProductionSecurity throws when https publicUrl lacks Plivo creds", async () => {
+  const { config, enforceVoiceProductionSecurity } = await import("../src/config");
+  const prevUrl = config.publicUrl;
+  const prevToken = config.plivo.authToken;
+  try {
+    config.publicUrl = "https://voice.example.com";
+    config.plivo.authToken = "";
+    assert.throws(() => enforceVoiceProductionSecurity(), /Voice production security check failed/);
+  } finally {
+    config.publicUrl = prevUrl;
+    config.plivo.authToken = prevToken;
+  }
+});

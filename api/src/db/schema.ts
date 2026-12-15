@@ -374,6 +374,11 @@ export const notifications = pgTable("notifications", {
   createdAt: createdAt(),
 }, (t) => [index("notifications_clinic_created").on(t.clinicId, t.createdAt)]);
 
+export const webhookNonces = pgTable("webhook_nonces", {
+  nonce: text("nonce").primaryKey(),
+  at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+});
+
 export const auditLogs = pgTable("audit_logs", {
   id: id(),
   userId: text("user_id"),

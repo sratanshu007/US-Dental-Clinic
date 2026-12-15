@@ -122,11 +122,12 @@ function nowBlock(s: Session): string {
 export const disclosure = (clinicName: string) =>
   `This call is from ${clinicName}, and we're recording this call for monitoring purposes. I'm the clinic's AI assistant.`;
 
-/** Adds the disclosure to a clinic's custom greeting unless it already covers recording and AI. */
+/** Adds the disclosure to a clinic's custom greeting unless it already covers clinic name, recording, and AI. */
 export function withDisclosure(greeting: string, clinicName: string): string {
   let g = greeting.trim();
   const low = g.toLowerCase();
-  if (/\b(ai|virtual assistant|automated)\b/.test(low) && /record/.test(low)) return g;
+  const hasClinic = clinicName ? low.includes(clinicName.toLowerCase()) : true;
+  if (hasClinic && /\b(ai|virtual assistant|automated)\b/.test(low) && /record/.test(low)) return g;
   if (g && !".!?".includes(g[g.length - 1])) g += ".";
   const d = disclosure(clinicName);
   // Put the disclosure before the closing question, so the caller hears it first
@@ -148,7 +149,7 @@ export function openingLine(s: Session): string {
   const c = s.clinic;
   if (s.purpose === "RECEPTION") {
     const g = withDisclosure(
-      c.greeting || `Hi, thanks for calling ${c.name}! I'm the AI assistant, and this call is recorded. How can I help you today?`,
+      c.greeting || `Hi, thanks for calling ${c.name}. How can I help you today?`,
       c.name,
     );
     return c.spanish ? `${g} Para español, puede hablar en español.` : g;

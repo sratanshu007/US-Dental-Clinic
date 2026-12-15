@@ -19,7 +19,7 @@ export function securityProblems(env = process.env): string[] {
 }
 
 export function enforceProductionSecurity(): void {
-  if (config.env !== "production") return;
+  if (config.env !== "production" && !config.publicApiUrl.startsWith("https://")) return;
   const problems = securityProblems();
   if (problems.length) {
     console.error("[security] refusing to start in production:\n - " + problems.join("\n - "));

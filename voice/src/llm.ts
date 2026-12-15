@@ -23,8 +23,7 @@ export async function* chatStream(messages: Message[], tools: ToolDef[], signal:
     signal,
   });
   if (!r.ok || !r.body) {
-    const errBody = await r.text().catch(() => "");
-    log.error("llm error", { status: r.status, body: errBody.slice(0, 400) });
+    log.error("llm error", { status: r.status, requestId: r.headers.get("x-request-id") ?? null });
     throw new Error(`LLM request failed (${r.status})`);
   }
   const reader = r.body.getReader();

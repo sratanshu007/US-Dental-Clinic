@@ -21,10 +21,18 @@ export interface Session {
   features?: Record<string, boolean>;
 }
 
-export async function startCall(direction: string, from: string, to: string, plivoCallUuid: string | null, taskId?: string | null): Promise<Session> {
+export interface UnavailableSession {
+  available: false;
+  reason: string;
+  fallbackTransfer?: string | null;
+}
+
+export type SessionResponse = (Session & { available?: true }) | UnavailableSession;
+
+export async function startCall(direction: string, from: string, to: string, plivoCallUuid: string | null, taskId?: string | null): Promise<SessionResponse> {
   const r = await post("/calls/start", { direction, from, to, plivoCallUuid, taskId: taskId ?? null });
   if (!r.ok) throw new Error(`calls/start ${r.status}`);
-  return (await r.json()) as Session;
+  return (await r.json()) as SessionResponse;
 }
 
 /** Run an AI tool on the API. Errors come back as {ok:false,error} so the AI can recover. */
@@ -62,6 +70,11 @@ export interface CallQuality {
 
 export async function endCall(callId: string, transcript: string, summary: string | null, durationSec: number, quality?: CallQuality): Promise<void> {
   try { await post(`/calls/${callId}/end`, { transcript, summary, durationSec, quality }); } catch { /* best effort */ }
+}
+
+export async function saveSummary(callId: string, summary: string | null): Promise<void> {
+  if (!summary) return;
+  try { await post(`/calls/${callId}/summary`, { summary }); } catch { /* best effort */ }
 }
 
 /** Send the call recording (WAV) to the API, which encrypts and stores it. */
