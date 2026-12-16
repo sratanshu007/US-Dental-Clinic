@@ -101,8 +101,18 @@ export async function api<T = any>(path: string, init: { method?: string; body?:
     if (typeof window !== "undefined") window.location.href = "/login?expired=1";
   }
   const text = await r.text();
-  const data = text ? JSON.parse(text) : null;
-  if (!r.ok) throw new ApiError(r.status, data?.error ?? `Request failed (${r.status})`);
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!r.ok) {
+    const issue = Array.isArray(data?.details) && data.details[0]
+      ? ` (${Array.isArray(data.details[0].path) && data.details[0].path.length ? `${data.details[0].path.join(".")}: ` : ""}${data.details[0].message ?? ""})`
+      : "";
+    throw new ApiError(r.status, `${data?.error ?? `Request failed (${r.status})`}${issue}`);
+  }
   return data as T;
 }
 

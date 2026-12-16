@@ -499,9 +499,13 @@ function PracticeSoftware({ providers, services }: { providers: any[]; services:
 
       {form.type === "NEXHEALTH" && (
         <>
-          {!data.nexhealthConfigured && (
+          {data.nexhealthConfigured === undefined ? (
             <div className="alert" style={{ marginBottom: 12 }}>
-              Account-level <code>NEXHEALTH_API_KEY</code> is not set in the API environment yet. Save it in <code>api/.env</code> before testing live calls.
+              Your API server is still running an older build (missing NexHealth support). Pull latest code on the VPS, build, and restart <code>api</code>.
+            </div>
+          ) : !data.nexhealthConfigured && (
+            <div className="alert" style={{ marginBottom: 12 }}>
+              Account-level <code>NEXHEALTH_API_KEY</code> is not set in the API environment yet. Save it in <code>api/.env</code> and restart <code>api</code> before testing live calls.
             </div>
           )}
 
