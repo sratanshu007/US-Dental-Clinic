@@ -86,6 +86,8 @@ clinicRouter.get("/dashboard", ah(async (req, res) => {
 const apptView = (a: any) => ({
   id: a.id, startAt: a.startAt, endAt: a.endAt, status: a.status, source: a.source, reason: a.reason,
   confirmedAt: a.confirmedAt, reminderSentAt: a.reminderSentAt,
+  pmsSyncStatus: a.pmsSyncStatus ?? null, pmsAppointmentId: a.pmsAppointmentId ?? null,
+  pmsForeignId: a.pmsForeignId ?? null, pmsSyncedAt: a.pmsSyncedAt ?? null, pmsError: a.pmsError ?? null,
   patient: a.patient ? patientView(a.patient) : undefined,
   provider: a.provider ? { id: a.provider.id, name: a.provider.name } : null,
   service: a.service ? { id: a.service.id, name: a.service.name } : null,
@@ -139,7 +141,11 @@ clinicRouter.get("/appointments/:id", ah(async (req, res) => {
 clinicRouter.get("/availability", ah(async (req, res) => {
   const clinicId = clinicScope(req);
   const q = z.object({ date: dateStr, serviceId: z.string().optional(), providerId: z.string().optional() }).parse(req.query);
-  res.json(await getAvailability({ clinicId, ...q }));
+  try {
+    res.json(await getAvailability({ clinicId, ...q }));
+  } catch (e) {
+    throw new HttpError(502, (e as Error).message);
+  }
 }));
 
 clinicRouter.post("/appointments", ah(async (req, res) => {

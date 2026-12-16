@@ -158,10 +158,28 @@ async function ensurePatient(clinic: Clinic, od: ReturnType<typeof odClient>, pa
   return match;
 }
 
-/** Write one of our appointments into Open Dental (create, move or break). Safe to call repeatedly. */
+/** Write one of our appointments into the connected PMS (Open Dental or NexHealth). Safe to call repeatedly. */
 export async function pushAppointment(clinicId: string, appointmentId: string, replacedId?: string): Promise<void> {
   const clinic = await db.query.clinics.findFirst({ where: eq(schema.clinics.id, clinicId) });
-  if (!clinic || clinic.pmsType !== "OPEN_DENTAL" || !features(clinic).pmsSync) return;
+  if (!clinic || !features(clinic).pmsSync) return;
+  if (clinic.pmsType === "NEXHEALTH") {
+    const appt = await db.query.appointments.findFirst({ where: eq(schema.appointments.id, appointmentId), with: { service: true, patient: true } });
+    if (!appt) return;
+    const { pushNexhealthAppointment, cancelNexhealthAppointment } = await import("./nexhealth");
+    if (appt.status === "CANCELLED") {
+      if (appt.pmsAppointmentId) await cancelNexhealthAppointment(clinic, appt.pmsAppointmentId);
+      return;
+    }
+    if (!appt.patient) return;
+    try {
+      await pushNexhealthAppointment(clinic, appt, appt.patient);
+    } catch (e) {
+      await db.update(schema.appointments).set({ pmsSyncStatus: "FAILED", pmsError: (e as Error).message.slice(0, 300) }).where(eq(schema.appointments.id, appt.id));
+      throw e;
+    }
+    return;
+  }
+  if (clinic.pmsType !== "OPEN_DENTAL") return;
   const appt = await db.query.appointments.findFirst({ where: eq(schema.appointments.id, appointmentId), with: { service: true } });
   if (!appt) return;
   try {

@@ -60,7 +60,12 @@ export default function Admin() {
                     <select value={c.billingStatus} onChange={(e) => api(`/admin/clinics/${c.id}`, { method: "PATCH", body: { billingStatus: e.target.value } }).then(reload)}>
                       {["TRIAL", "MANUAL", "ACTIVE", "PAST_DUE", "CANCELED"].map((b) => <option key={b} value={b}>{b.replace("_", " ").toLowerCase()}</option>)}
                     </select>
-                    {c.pmsSyncError && <div className="small" style={{ color: "#b91c1c" }} title={c.pmsSyncError}>Open Dental sync error</div>}
+                    {c.pmsType !== "NONE" && (
+                      <div className="small muted">
+                        PMS: {c.pmsType === "NEXHEALTH" ? `NexHealth${c.pmsSyncEnabled ? " (live)" : " (setup)"}` : "Open Dental"}
+                      </div>
+                    )}
+                    {c.pmsSyncError && <div className="small" style={{ color: "#b91c1c" }} title={c.pmsSyncError}>PMS sync error</div>}
                   </td>
                   <td>{c.thisMonth.calls}</td>
                   <td>{c.thisMonth.minutes}</td>
@@ -82,10 +87,19 @@ export default function Admin() {
 }
 
 function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
-  const [f, setF] = useState({ name: "", aiPhoneNumber: "", timezone: "America/Chicago", address: "", transferNumber: "", ownerName: "", ownerEmail: "", ownerPassword: "", plan: "GROWTH", billingStatus: "TRIAL" });
+  const [f, setF] = useState({ name: "", aiPhoneNumber: "", timezone: "America/Chicago", address: "", transferNumber: "", ownerName: "", ownerEmail: "", ownerPassword: "", plan: "GROWTH", billingStatus: "TRIAL", pmsType: "NONE", pmsSubdomain: "", pmsLocationId: "" });
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [insts, setInsts] = useState<any[] | null>(null);
   const set = (k: keyof typeof f) => (e: any) => setF({ ...f, [k]: e.target.value });
+  async function loadNex() {
+    setErr(null);
+    try {
+      const r = await api<any>("/admin/nexhealth/institutions");
+      if (!r.ok) throw new Error(r.error);
+      setInsts(r.institutions ?? []);
+    } catch (e: any) { setErr(e.message); }
+  }
   async function save() {
     setBusy(true);
     setErr(null);
@@ -95,6 +109,8 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
           name: f.name, aiPhoneNumber: f.aiPhoneNumber, timezone: f.timezone, address: f.address || undefined, transferNumber: f.transferNumber || undefined,
           owner: { name: f.ownerName, email: f.ownerEmail, password: f.ownerPassword },
           plan: f.plan, billingStatus: f.billingStatus,
+          pmsType: f.pmsType,
+          ...(f.pmsType === "NEXHEALTH" ? { pmsSubdomain: f.pmsSubdomain || undefined, pmsLocationId: f.pmsLocationId || undefined } : {}),
         },
       });
       onDone();
@@ -141,6 +157,45 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
           </select>
         </div>
       </div>
+      <div className="field"><label>Practice software (optional)</label>
+        <div className="row" style={{ gap: 8 }}>
+          <select value={f.pmsType} onChange={(e) => setF({ ...f, pmsType: e.target.value })} style={{ flex: 1 }}>
+            <option value="NONE">None (built-in calendar)</option>
+            <option value="NEXHEALTH">NexHealth (Dentrix, Eaglesoft, Open Dental, Cloud)</option>
+            <option value="OPEN_DENTAL">Open Dental (Direct eConnector)</option>
+          </select>
+          {f.pmsType === "NEXHEALTH" && <button type="button" onClick={loadNex}>Load Portal List</button>}
+        </div>
+      </div>
+      {f.pmsType === "NEXHEALTH" && (
+        <>
+          {insts && (
+            <div className="field">
+              <label>Pick NexHealth institution location</label>
+              <select
+                value={f.pmsSubdomain && f.pmsLocationId ? `${f.pmsSubdomain}::${f.pmsLocationId}` : ""}
+                onChange={(e) => {
+                  const [sub, loc] = e.target.value.split("::");
+                  if (sub && loc) setF({ ...f, pmsSubdomain: sub, pmsLocationId: loc });
+                }}
+              >
+                <option value="">Choose…</option>
+                {insts.flatMap((inst: any) =>
+                  (inst.locations?.length ? inst.locations : []).map((loc: any) => (
+                    <option key={`${inst.subdomain}-${loc.id}`} value={`${inst.subdomain}::${loc.id}`}>
+                      {inst.name} ({inst.subdomain}) — {loc.name} #{loc.id}
+                    </option>
+                  )),
+                )}
+              </select>
+            </div>
+          )}
+          <div className="grid k2">
+            <div className="field"><label>NexHealth Subdomain</label><input value={f.pmsSubdomain} onChange={set("pmsSubdomain")} placeholder="e.g. demo_dental" /></div>
+            <div className="field"><label>NexHealth Location ID</label><input value={f.pmsLocationId} onChange={set("pmsLocationId")} placeholder="e.g. 12345" /></div>
+          </div>
+        </>
+      )}
       <div className="row" style={{ justifyContent: "flex-end" }}>
         <button onClick={onClose}>Cancel</button>
         <button className="primary" disabled={busy || !f.name || !f.aiPhoneNumber || !f.ownerEmail || f.ownerPassword.length < 12} onClick={save}>{busy ? "Creating…" : "Create clinic"}</button>

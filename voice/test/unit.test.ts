@@ -92,6 +92,18 @@ test("v6: Spanish clinics get the Spanish block + bilingual greeting; English cl
   assert.match(config.deepgram.spanishVoice, /^aura-2-\w+-es$/, "a code-switching Aura-2 Spanish voice");
 });
 
+test("nexhealth: livePms instructs checking live slots and honoring pendingSync/fallbackRequest", async () => {
+  const { buildPrompt } = await import("../src/prompts");
+  const s: any = {
+    callId: "c-nex", purpose: "RECEPTION", patient: null, services: [], providers: [], openSlots: [],
+    clinic: { name: "Nex Dental", businessHours: {}, nowLocal: "Tuesday", todayISO: "2026-12-16", livePms: true },
+  };
+  const p = buildPrompt(s);
+  assert.match(p, /Live calendar is connected via PMS/);
+  assert.match(p, /pendingSync: true/);
+  assert.match(p, /fallbackRequest: true/);
+});
+
 test("v6: recall calls use the recall prompt, confirm identity first and mention the last visit", async () => {
   const { buildPrompt, openingLine } = await import("../src/prompts");
   const s: any = {

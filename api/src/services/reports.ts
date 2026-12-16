@@ -13,13 +13,18 @@ export async function dailySummary(clinicId: string, dateISO?: string, clinicOve
   const to = day.endOf("day").toJSDate();
   const A = schema.appointments;
 
-  const [byStatus, [{ n: newBookingsByAi }], [{ n: callsHandled }], [{ n: newLeads }], [{ a: avgRating, n: feedbackCount }]] =
+  const [byStatus, byPmsSync, [{ n: newBookingsByAi }], [{ n: callsHandled }], [{ n: newLeads }], [{ a: avgRating, n: feedbackCount }]] =
     await Promise.all([
       db
         .select({ status: A.status, n: count() })
         .from(A)
         .where(and(eq(A.clinicId, clinicId), gte(A.startAt, from), lt(A.startAt, to)))
         .groupBy(A.status),
+      db
+        .select({ sync: A.pmsSyncStatus, n: count() })
+        .from(A)
+        .where(and(eq(A.clinicId, clinicId), gte(A.createdAt, from), lt(A.createdAt, to)))
+        .groupBy(A.pmsSyncStatus),
       db
         .select({ n: count() })
         .from(A)
@@ -39,6 +44,7 @@ export async function dailySummary(clinicId: string, dateISO?: string, clinicOve
     ]);
 
   const s = Object.fromEntries(byStatus.map((r) => [r.status, Number(r.n)])) as Record<string, number>;
+  const ps = Object.fromEntries(byPmsSync.filter((r) => r.sync).map((r) => [r.sync!, Number(r.n)])) as Record<string, number>;
 
   const scheduled = (s.BOOKED ?? 0) + (s.CONFIRMED ?? 0) + (s.SHOWED ?? 0) + (s.NO_SHOW ?? 0);
   return {
@@ -50,6 +56,9 @@ export async function dailySummary(clinicId: string, dateISO?: string, clinicOve
     cancelled: s.CANCELLED ?? 0,
     rescheduled: s.RESCHEDULED ?? 0,
     newBookingsByAi: Number(newBookingsByAi),
+    pmsAutoSynced: ps.CONFIRMED ?? 0,
+    pmsPendingSync: ps.PENDING_SYNC ?? 0,
+    pmsFallbackFailed: (ps.FAILED ?? 0) + (ps.TIMED_OUT ?? 0),
     callsHandled: Number(callsHandled),
     newLeads: Number(newLeads),
     feedbackCount: Number(feedbackCount),

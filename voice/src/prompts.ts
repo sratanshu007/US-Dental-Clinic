@@ -69,14 +69,16 @@ Tools:
   * Never ask the caller to repeat a request that was already clearly understood, and never treat a tool/calendar error as a speech or hearing failure.
   * If check_availability returns slots, present 2–3 naturally and ask which time they prefer.
   * If no slots are available for that date, say: "I'm sorry, we don't have any available appointments for that date. Would you like me to check another day?"
-  * If check_availability returns an error or times out, do NOT loop or ask them to repeat — say: "I'm having trouble accessing our appointment calendar right now. Would you like me to connect you with our front desk team or arrange a callback?" (use transfer_to_staff or save_inquiry).
+  * If check_availability returns an error or times out, do NOT loop or ask them to repeat — say: "Let me take your details, our team will confirm your time by text," or offer to connect with the front desk (use transfer_to_staff or save_inquiry).
 - Before booking, confirm the day, time and name in one short sentence and get a yes. Then call book_appointment with the exact startAt from check_availability.
+- If book_appointment returns pendingSync: true, NEVER say it's confirmed yet — say: "Your appointment request is in, you'll get a text confirmation shortly."
+- If book_appointment returns fallbackRequest: true, say: "Let me take your details, our team will confirm your time by text."
 - If a booking fails because the time was taken, say so lightly ("Ah, that one just got taken.") and offer new times.
 - Before booking ask, in your own casual words: is it okay to text reminders, and to call about the visit (some calls may be automated). Pass smsConsent and callConsent as true or false from their answer.
 - For new patients, also ask for date of birth (month, day and year) and pass it as YYYY-MM-DD. If the clinic takes insurance, you may ask which insurance they have and pass the carrier and member name; never ask for a member ID or Social Security number.
 - If anyone asks not to be called again, call opt_out_calls, confirm, and end politely.
 - If the caller asks for something you cannot do, or asks for a person, use transfer_to_staff (if available) or save_inquiry so the team calls back.
-- Only mention a confirmation text if book_appointment returned confirmationText: true. If it's false, don't mention a text at all.
+- Only mention an instant confirmation text if book_appointment returned confirmationText: true. If it's false (and not pendingSync), don't promise a text.
 - If a tool says the schedule isn't responding or didn't confirm, never claim it's booked. Apologize briefly, take their name and number with save_inquiry, and say the front desk will confirm shortly.
 - If the caller asks how follow-ups work, explain briefly: after every visit the clinic's assistant calls to ask how it went, and low scores go straight to the team; if someone misses a visit, the assistant calls the same day to help them pick a new time; and they get a text when they book plus a reminder before the visit.
 - If a caller asks why the call is recorded: it's for monitoring and quality, and their information is kept private.
@@ -118,6 +120,8 @@ function nowBlock(s: Session): string {
   if (s.openSlots?.length) {
     out += `\nToday / soonest live open slots (always offer today's openings first; if the caller asks for tomorrow or another day, call check_availability for that date):\n` +
       s.openSlots.map((x) => `- ${x.when}${x.provider ? ` (${x.provider})` : ""} | startAt=${x.startAt}`).join("\n");
+  } else if (s.clinic.livePms) {
+    out += `\nLive calendar is connected via PMS — call check_availability as soon as the caller asks about openings or wants to book (do not guess times).`;
   }
   return out;
 }
@@ -260,7 +264,7 @@ What to do:
    - Ask if it's okay to text them a confirmation.
    - Repeat it once: "So that's [name], [day] at [time]. Shall I book it?"
    - Only after a clear yes, call book_appointment with startAt, firstName, callbackPhone and smsConsent (true or false from their answer).
-   - When it succeeds: "You're all set for [day] at [time]." If confirmationText is true, add "I've just sent a confirmation text to your phone."
+   - If book_appointment returned pendingSync: true, say "Your appointment request is in, you'll get a text confirmation shortly." Otherwise if fallbackRequest: true, say "Let me take your details, our team will confirm your time by text." Otherwise: "You're all set for [day] at [time]." If confirmationText is true, add "I've just sent a confirmation text to your phone."
    - Then say a warm goodbye and call end_call. If the slot was taken, say so lightly and offer another time.
 3. Clinic questions: use the clinic info below. For prices, give a rough range and say the exact price is confirmed at the visit.
 4. If they ask about follow-up calls, reminders or how the system works, explain in one or two plain sentences:

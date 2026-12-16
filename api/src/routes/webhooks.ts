@@ -1,11 +1,13 @@
 // Plivo webhooks: incoming SMS replies (confirm, opt-out, feedback) and delivery reports.
 import { Router, type Request } from "express";
+import crypto from "node:crypto";
 import { and, asc, desc, eq, gte, inArray } from "drizzle-orm";
 import { validateV3Signature } from "../lib/plivo";
 import { config } from "../config";
 import { db, schema } from "../db";
 import { audit } from "../lib/audit";
-import { encrypt } from "../lib/crypto";
+import { encrypt, safeEqual } from "../lib/crypto";
+import { processNexhealthWebhookEvent } from "../services/nexhealth";
 import { ah, HttpError } from "../lib/http";
 import { formatUsPhone, normalizeUsPhone } from "../lib/phone";
 import { speakable } from "../lib/time";
@@ -172,4 +174,74 @@ webhookRouter.post("/plivo/sms-status", ah(async (req, res) => {
     await db.update(schema.smsMessages).set({ status }).where(eq(schema.smsMessages.providerMessageId, id));
   }
   res.status(200).send("ok");
+}));
+
+// ---------------- NexHealth webhooks (appointment_insertion.complete / .failed / .timed_out) ----------------
+
+export function verifyNexhealthSignature(raw: Buffer, headerSig: string | undefined): boolean {
+  const secret = config.nexhealth.webhookSecret;
+  if (!secret) {
+    const allowUnsigned =
+      process.env.ALLOW_UNSIGNED_WEBHOOKS === "true" &&
+      config.env !== "production" &&
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(config.publicApiUrl);
+    return allowUnsigned;
+  }
+  if (!headerSig) return false;
+  const clean = headerSig.replace(/^sha256=/i, "").trim();
+  const expectedHex = crypto.createHmac("sha256", secret).update(raw).digest("hex");
+  const expectedB64 = crypto.createHmac("sha256", secret).update(raw).digest("base64");
+  return safeEqual(clean.toLowerCase(), expectedHex) || safeEqual(clean, expectedB64);
+}
+
+export function computeNexhealthEventKey(raw: Buffer, body: any): string {
+  const eventName = String(body?.event ?? body?.event_name ?? body?.type ?? "unknown");
+  const apptData = body?.data?.appointment ?? body?.data?.appt ?? body?.data ?? {};
+  const externalId = apptData?.id ? String(apptData.id) : "";
+  const updatedStamp = String(apptData?.updated_at ?? body?.timestamp ?? "");
+  return crypto
+    .createHash("sha256")
+    .update(`${eventName}:${externalId || "none"}:${updatedStamp || crypto.createHash("sha1").update(raw).digest("hex")}`)
+    .digest("hex");
+}
+
+webhookRouter.post("/nexhealth", ah(async (req, res) => {
+  const raw = ((req as any).rawBody as Buffer | undefined) ?? Buffer.from(JSON.stringify(req.body ?? {}), "utf8");
+  const sig = String(
+    req.headers["x-nexhealth-signature"] ?? req.headers["nex-signature"] ?? req.headers["x-signature"] ?? "",
+  ) || undefined;
+  if (!verifyNexhealthSignature(raw, sig)) {
+    return res.status(401).json({ error: "Invalid NexHealth signature" });
+  }
+
+  // Acknowledge fast (200) so NexHealth never pauses the endpoint; dedupe + process asynchronously
+  const body = (req.body && typeof req.body === "object" ? req.body : JSON.parse(raw.toString("utf8") || "{}")) as any;
+  const eventName = String(body?.event ?? body?.event_name ?? body?.type ?? "unknown");
+  const apptData = body?.data?.appointment ?? body?.data?.appt ?? body?.data ?? {};
+  const externalId = apptData?.id ? String(apptData.id) : "";
+  const subdomain = body?.subdomain ? String(body.subdomain) : null;
+  const eventKey = computeNexhealthEventKey(raw, body);
+
+  const inserted = await db
+    .insert(schema.pmsWebhookEvents)
+    .values({
+      provider: "NEXHEALTH",
+      eventKey,
+      eventName,
+      subdomain,
+      externalId: externalId || null,
+      payloadJson: body,
+      status: "PENDING",
+    })
+    .onConflictDoNothing()
+    .returning({ id: schema.pmsWebhookEvents.id });
+
+  res.status(200).json({ received: true, duplicate: inserted.length === 0 });
+
+  if (inserted.length > 0 && process.env.PMS_SYNC_INLINE !== "false") {
+    const id = inserted[0].id;
+    setImmediate(() => {
+      void processNexhealthWebhookEvent(id).catch((e) => console.error("[nexhealth webhook]", (e as Error).message));
+    });
+  }
 }));

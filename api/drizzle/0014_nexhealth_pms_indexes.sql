@@ -1,0 +1,1 @@
+CREATE INDEX "appointments_pms_appt_idx" ON "appointments" USING btree ("pms_appointment_id");

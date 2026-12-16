@@ -35,7 +35,14 @@ export const channelEnum = pgEnum("channel", ["CALL", "SMS"]);
 export const planEnum = pgEnum("plan", ["STARTER", "GROWTH", "PRO"]);
 // TRIAL/MANUAL = no card on file (founding clinics, invoices); PAST_DUE keeps working with a warning; CANCELED stops the AI.
 export const billingStatusEnum = pgEnum("billing_status", ["TRIAL", "MANUAL", "ACTIVE", "PAST_DUE", "CANCELED"]);
-export const pmsTypeEnum = pgEnum("pms_type", ["NONE", "OPEN_DENTAL"]);
+export const pmsTypeEnum = pgEnum("pms_type", ["NONE", "OPEN_DENTAL", "NEXHEALTH"]);
+
+export interface NexhealthMasterCache {
+  providers: Array<{ id: string; name: string }>;
+  appointmentTypes: Array<{ id: string; name: string; minutes?: number }>;
+  operatories: Array<{ id: string; name: string }>;
+  refreshedAt?: string;
+}
 
 /** { mon: [["09:00","17:00"]], tue: [...], ... } — an empty list means closed that day. */
 export type BusinessHours = Record<"mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun", [string, string][]>;
@@ -100,8 +107,16 @@ export const clinics = pgTable("clinics", {
   pmsType: pmsTypeEnum("pms_type").notNull().default("NONE"),
   pmsCustomerKeyEnc: text("pms_customer_key_enc"),
   pmsClinicNum: integer("pms_clinic_num"), // Open Dental ClinicNum (multi-location offices), optional
-  pmsOperatoryNum: integer("pms_operatory_num"), // operatory new AI bookings go into
-  pmsProviderMap: jsonb("pms_provider_map").$type<Record<string, number>>().notNull().default({}), // our providerId -> ProvNum
+  pmsOperatoryNum: integer("pms_operatory_num"), // operatory new AI bookings go into (Open Dental)
+  pmsProviderMap: jsonb("pms_provider_map").$type<Record<string, number | string>>().notNull().default({}), // our providerId -> ProvNum or NexHealth provider id
+  // NexHealth Synchronizer settings (per clinic)
+  pmsSubdomain: text("pms_subdomain"),
+  pmsLocationId: text("pms_location_id"),
+  pmsOperatoryId: text("pms_operatory_id"),
+  pmsSyncEnabled: boolean("pms_sync_enabled").notNull().default(false),
+  pmsServiceMap: jsonb("pms_service_map").$type<Record<string, string>>().notNull().default({}), // our serviceId -> NexHealth appointment_type_id
+  pmsWebhookSubscribedAt: timestamp("pms_webhook_subscribed_at", { withTimezone: true }),
+  pmsMasterCacheJson: jsonb("pms_master_cache_json").$type<NexhealthMasterCache>(),
   pmsLastSyncAt: timestamp("pms_last_sync_at", { withTimezone: true }),
   pmsSyncError: text("pms_sync_error"),
   createdAt: createdAt(),
@@ -222,6 +237,7 @@ export const patients = pgTable("patients", {
   dobEnc: text("dob_enc"),
   insuranceEnc: text("insurance_enc"), // "Carrier / member name" as the caller said it
   pmsPatNum: integer("pms_pat_num"),
+  pmsPatientId: text("pms_patient_id"), // NexHealth patient id
   guarantorId: text("guarantor_id"),
   lastVisitAt: timestamp("last_visit_at", { withTimezone: true }), // set when a visit is marked "came", or imported
   recallLastAt: timestamp("recall_last_at", { withTimezone: true }), // last recall call/text, so we don't repeat too soon
@@ -251,11 +267,18 @@ export const appointments = pgTable("appointments", {
   statusChangedAt: timestamp("status_changed_at", { withTimezone: true }),
   rescheduledFromId: text("rescheduled_from_id"),
   pmsAptNum: integer("pms_apt_num"),
+  pmsAppointmentId: text("pms_appointment_id"), // NexHealth appointment id
+  pmsForeignId: text("pms_foreign_id"), // real PMS id once NexHealth webhook confirms sync
+  pmsSyncStatus: text("pms_sync_status"), // PENDING_SYNC | CONFIRMED | FAILED | TIMED_OUT
   pmsSyncedAt: timestamp("pms_synced_at", { withTimezone: true }),
   pmsError: text("pms_error"),
+  confirmationSmsSentAt: timestamp("confirmation_sms_sent_at", { withTimezone: true }),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
-}, (t) => [index("appointments_clinic_start").on(t.clinicId, t.startAt)]);
+}, (t) => [
+  index("appointments_clinic_start").on(t.clinicId, t.startAt),
+  index("appointments_pms_appt_idx").on(t.pmsAppointmentId),
+]);
 
 export const calls = pgTable("calls", {
   id: id(),
@@ -283,6 +306,7 @@ export const calls = pgTable("calls", {
   needsReview: boolean("needs_review").notNull().default(false),
   recordingPath: text("recording_path"),
   recordingSeconds: integer("recording_seconds"),
+  pmsSlotLookups: integer("pms_slot_lookups").notNull().default(0),
 }, (t) => [index("calls_clinic_started").on(t.clinicId, t.startedAt)]);
 
 /** CRM contact / deal. Every AI inquiry lands here. */
@@ -459,6 +483,44 @@ export const pmsBusyBlocks = pgTable("pms_busy_blocks", {
   endAt: timestamp("end_at", { withTimezone: true }).notNull(),
   updatedAt: updatedAt(),
 }, (t) => [uniqueIndex("pms_busy_clinic_apt").on(t.clinicId, t.pmsAptNum), index("pms_busy_clinic_start").on(t.clinicId, t.startAt)]);
+
+/** Encrypted integration bearer tokens cached in PostgreSQL (e.g. NexHealth 55-min bearer token). */
+export const integrationTokens = pgTable("integration_tokens", {
+  key: text("key").primaryKey(),
+  tokenEnc: text("token_enc").notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  updatedAt: updatedAt(),
+});
+
+/** Deduplicated PMS webhook deliveries (NexHealth appointment_insertion.complete / .failed / .timed_out). */
+export const pmsWebhookEvents = pgTable("pms_webhook_events", {
+  id: id(),
+  provider: text("provider").notNull().default("NEXHEALTH"),
+  eventKey: text("event_key").notNull().unique(),
+  eventName: text("event_name").notNull(),
+  subdomain: text("subdomain"),
+  externalId: text("external_id"),
+  payloadJson: jsonb("payload_json").$type<Record<string, unknown>>().notNull(),
+  status: text("status").notNull().default("PENDING"), // PENDING | PROCESSED | FAILED | IGNORED
+  attempts: integer("attempts").notNull().default(0),
+  lastError: text("last_error"),
+  createdAt: createdAt(),
+  processedAt: timestamp("processed_at", { withTimezone: true }),
+}, (t) => [index("pms_webhook_status_created").on(t.status, t.createdAt)]);
+
+/** Non-PHI API/webhook usage metering for NexHealth ($0.10/call, $0.05/webhook) and latency/status monitoring. */
+export const pmsCallLogs = pgTable("pms_call_logs", {
+  id: id(),
+  clinicId: text("clinic_id").references(() => clinics.id, { onDelete: "cascade" }),
+  provider: text("provider").notNull().default("NEXHEALTH"),
+  kind: text("kind").notNull(), // API_CALL | WEBHOOK
+  endpoint: text("endpoint").notNull(), // path only, never query strings or PHI
+  statusCode: integer("status_code"),
+  latencyMs: integer("latency_ms"),
+  ok: boolean("ok").notNull().default(true),
+  costCents: integer("cost_cents").notNull().default(10),
+  createdAt: createdAt(),
+}, (t) => [index("pms_call_logs_clinic_created").on(t.clinicId, t.createdAt)]);
 
 /** One row per clinic per month: minutes used, overage billed. */
 export const usagePeriods = pgTable("usage_periods", {

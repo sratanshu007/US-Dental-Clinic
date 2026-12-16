@@ -25,11 +25,30 @@ import { billingAllowsService, features } from "../services/plans";
 import {
   bookAppointment, findNextSlots, findPatientForPhone, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
 } from "../services/scheduling";
+import { getNexAvailableSlots, isLiveNexhealthClinic, NexhealthError, type NexSlot } from "../services/nexhealth";
 
 export const internalRouter = Router();
 internalRouter.use(requireInternalKey);
 
 const AGENT = "voice-agent";
+const offeredNexSlots = new Map<string, { slot: NexSlot; at: number }>();
+
+function cacheOfferedSlot(callId: string, slot: NexSlot) {
+  const key = `${callId}:${Date.parse(slot.startAt)}`;
+  offeredNexSlots.set(key, { slot, at: Date.now() });
+  if (offeredNexSlots.size > 5000) {
+    const cutoff = Date.now() - 3600_000;
+    for (const [k, v] of offeredNexSlots) {
+      if (v.at < cutoff) offeredNexSlots.delete(k);
+    }
+  }
+}
+
+function takeOfferedSlot(callId: string, startAt: string): NexSlot | undefined {
+  const ms = Date.parse(startAt);
+  if (Number.isNaN(ms)) return undefined;
+  return offeredNexSlots.get(`${callId}:${ms}`)?.slot;
+}
 
 async function upcomingFor(clinicId: string, patientId: string, tz: string) {
   const rows = await db.query.appointments.findMany({
@@ -131,6 +150,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   const now = DateTime.now().setZone(clinic.timezone);
   const todayISO = now.toISODate()!;
   const tomorrowISO = now.plus({ days: 1 }).toISODate()!;
+  const liveNex = isLiveNexhealthClinic(clinic);
   const [services, providers, todaySlots, fallbackSlots] = await Promise.all([
     db.query.services.findMany({
       where: and(eq(schema.services.clinicId, clinicId), eq(schema.services.active, true)),
@@ -138,8 +158,9 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     db.query.providers.findMany({
       where: and(eq(schema.providers.clinicId, clinicId), eq(schema.providers.active, true)),
     }),
-    getAvailability({ clinicId: clinic.id, date: todayISO }).catch(() => []),
-    findNextSlots({ clinicId: clinic.id, limit: 6 }).catch(() => []),
+    // Cost control: for live NexHealth clinics, defer GET /available_slots until caller actually expresses booking intent
+    liveNex ? Promise.resolve([]) : getAvailability({ clinicId: clinic.id, date: todayISO }).catch(() => []),
+    liveNex ? Promise.resolve([]) : findNextSlots({ clinicId: clinic.id, limit: 6 }).catch(() => []),
   ]);
   // Prioritize today's live dashboard/open slots first; only include future days if today has fewer than 6 openings
   const seenStart = new Set(todaySlots.slice(0, 6).map((s) => s.startAt));
@@ -173,6 +194,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
       spanish: clinic.spanishEnabled && f.spanish,
       // Phone line rules the agent must follow (AI + transcription disclosure, automated-call consent)
       collectInsurance: true,
+      livePms: liveNex,
       nowLocal: now.toFormat("cccc, LLLL d, yyyy h:mm a"), todayISO: now.toISODate(),
     },
     services: services.map((s) => ({ id: s.id, name: s.name, durationMin: s.durationMin, description: s.description })),
@@ -308,10 +330,42 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         }
       }
 
-      let slots = resolvedDate
-        ? await getAvailability({ clinicId: clinic.id, date: resolvedDate, serviceId: resolvedServiceId, providerId: resolvedProviderId })
-        : await findNextSlots({ clinicId: clinic.id, serviceId: resolvedServiceId, providerId: resolvedProviderId, partOfDay: a.partOfDay, limit: 12 });
-      if (resolvedDate && a.partOfDay && a.partOfDay !== "any") {
+      let slots: NexSlot[];
+      if (isLiveNexhealthClinic(clinic)) {
+        try {
+          const r = await getNexAvailableSlots(clinic, {
+            date: resolvedDate,
+            days: 7,
+            serviceId: resolvedServiceId,
+            providerId: resolvedProviderId,
+            callId: call.id,
+          });
+          if (r.limitReached) {
+            return res.json({
+              slots: [],
+              ok: false,
+              limitReached: true,
+              error: "We already checked live openings twice on this call. Offer the times already checked, or call save_inquiry for a front-desk callback.",
+            });
+          }
+          slots = r.slots.length ? r.slots : (r.nearbySlots ?? []);
+          for (const s of slots) cacheOfferedSlot(call.id, s);
+        } catch (e) {
+          const msg = e instanceof NexhealthError ? e.message : "Calendar not responding";
+          console.error("[nexhealth check_availability]", msg);
+          return res.json({
+            slots: [],
+            ok: false,
+            pmsUnavailable: true,
+            error: "The live schedule is temporarily unavailable. Say: 'Let me take your details, our team will confirm your time by text,' and call save_inquiry.",
+          });
+        }
+      } else {
+        slots = resolvedDate
+          ? await getAvailability({ clinicId: clinic.id, date: resolvedDate, serviceId: resolvedServiceId, providerId: resolvedProviderId })
+          : await findNextSlots({ clinicId: clinic.id, serviceId: resolvedServiceId, providerId: resolvedProviderId, partOfDay: a.partOfDay, limit: 12 });
+      }
+      if ((resolvedDate || isLiveNexhealthClinic(clinic)) && a.partOfDay && a.partOfDay !== "any") {
         slots = slots.filter((s) => {
           const h = DateTime.fromISO(s.startAt).setZone(tz).hour;
           return a.partOfDay === "morning" ? h < 12 : a.partOfDay === "afternoon" ? h >= 12 && h < 17 : h >= 17;
@@ -377,11 +431,18 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       const onFile = lookup.kind === "match" ? lookup.patient : null;
       const mayEdit = !onFile || call.verifiedPatientId === onFile.id;
       try {
-        const { appointment: appt, patientId, patientCreated } = await bookAppointment({
+        const offered = takeOfferedSlot(call.id, a.startAt);
+        const { appointment: appt, patientId, patientCreated, pendingSync, fallbackRequest, smsSent } = await bookAppointment({
           clinicId: clinic.id, patientId: onFile?.id, patientPhone: bookPhone,
           firstName: mayEdit || !onFile?.firstName ? a.firstName : undefined,
           lastName: mayEdit || !onFile?.lastName ? a.lastName : undefined,
-          startAt: a.startAt, serviceId: a.serviceId, providerId: a.providerId, reason: a.reason,
+          startAt: a.startAt,
+          endAt: offered?.endAt,
+          serviceId: a.serviceId,
+          providerId: a.providerId ?? offered?.providerId ?? undefined,
+          nexProviderId: offered?.nexProviderId,
+          nexOperatoryId: offered?.nexOperatoryId,
+          reason: a.reason,
           smsConsent: mayEdit || !onFile ? a.smsConsent : undefined,
           // Only when the caller said yes to calls about their visit, including automated calls (TCPA)
           callConsent: a.callConsent === true && mayEdit ? true : undefined,
@@ -415,9 +476,29 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
           }
         }
         await log("BOOKED", appt.id);
+        if (pendingSync) {
+          return res.json({
+            ok: true,
+            pendingSync: true,
+            appointmentId: appt.id,
+            when: speakable(appt.startAt, tz),
+            confirmationText: false,
+            note: "Booking submitted to the PMS and syncing now. Do NOT say it is already confirmed — say: 'Your appointment request is in, you'll get a text confirmation shortly.'",
+          });
+        }
+        if (fallbackRequest) {
+          return res.json({
+            ok: true,
+            fallbackRequest: true,
+            appointmentId: appt.id,
+            when: speakable(appt.startAt, tz),
+            confirmationText: false,
+            note: "Live PMS was unavailable; booking request was saved for the front desk. Say: 'Let me take your details, our team will confirm your time by text.'",
+          });
+        }
         // Tell the AI whether a confirmation text is actually going out, so it never promises one that won't arrive
         const booked = await db.query.patients.findFirst({ where: eq(schema.patients.id, appt.patientId) });
-        const textSent = !!(clinic.smsEnabled && booked?.smsConsent && !booked.smsOptOut);
+        const textSent = smsSent !== undefined ? smsSent : !!(clinic.smsEnabled && booked?.smsConsent && !booked.smsOptOut);
         return res.json({
           ok: true, appointmentId: appt.id, when: speakable(appt.startAt, tz), confirmationText: textSent,
           note: textSent ? "A confirmation text is going to their phone." : "No text will be sent (no text consent or texts are off). Don't mention a text.",
@@ -553,14 +634,17 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       const a = z.object({ appointmentId: z.string(), newStartAt: z.string() }).parse(args);
       const old = await ownedAppointment(call, clinic.id, phone, a.appointmentId);
       try {
-        const { appointment: appt } = await bookAppointment({
-          clinicId: clinic.id, patientId: old.patientId, patientPhone: old.patient.phone, startAt: a.newStartAt, serviceId: old.serviceId,
-          providerId: old.providerId, reason: old.reason ?? undefined, rescheduledFromId: old.id,
+        const offered = takeOfferedSlot(call.id, a.newStartAt);
+        const { appointment: appt, pendingSync, fallbackRequest } = await bookAppointment({
+          clinicId: clinic.id, patientId: old.patientId, patientPhone: old.patient.phone, startAt: a.newStartAt, endAt: offered?.endAt,
+          serviceId: old.serviceId, providerId: old.providerId ?? offered?.providerId ?? undefined,
+          nexProviderId: offered?.nexProviderId, nexOperatoryId: offered?.nexOperatoryId,
+          reason: old.reason ?? undefined, rescheduledFromId: old.id,
           source: call.direction === "INBOUND" ? "AI_CALL" : "AI_OUTBOUND",
         });
         await setOutcome(call.id, "RESCHEDULED", appt.id);
         await log("RESCHEDULED", appt.id);
-        return res.json({ ok: true, appointmentId: appt.id, when: speakable(appt.startAt, tz) });
+        return res.json({ ok: true, appointmentId: appt.id, when: speakable(appt.startAt, tz), pendingSync: !!pendingSync, fallbackRequest: !!fallbackRequest });
       } catch (e) {
         if (e instanceof HttpError && e.status === 409) return res.json({ ok: false, error: "That time was just taken. Offer other times." });
         throw e;

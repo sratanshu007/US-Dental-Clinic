@@ -92,6 +92,20 @@
       "when": 1797318263291,
       "tag": "0012_consent_events_and_phone_optouts",
       "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797413837862,
+      "tag": "0013_nexhealth_pms_sync",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1797413850779,
+      "tag": "0014_nexhealth_pms_indexes",
+      "breakpoints": true
     }
   ]
 }

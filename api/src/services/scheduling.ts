@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import { DateTime } from "luxon";
 import { db, schema } from "../db";
 import type { Appointment, Clinic, Patient } from "../db/schema";
@@ -9,8 +9,10 @@ import { nextCallingTime, openWindows, speakable } from "../lib/time";
 import { notifyClinic } from "./notify";
 import { sendSms } from "./sms";
 import { bookedText } from "./smsText";
-import { queuePmsPush } from "./pmsQueue";
+import { queueNexhealthCancel, queuePmsPush } from "./pmsQueue";
 import { features } from "./plans";
+import { getNexAvailableSlots, isLiveNexhealthClinic, NexhealthError, pushNexhealthAppointment } from "./nexhealth";
+import { scrub } from "../lib/alerts";
 
 /** Statuses that occupy a slot on the calendar. */
 export const ACTIVE_STATUSES = ["BOOKED", "CONFIRMED", "SHOWED"] as const;
@@ -21,6 +23,8 @@ export interface Slot {
   label: string; // "Tuesday, March 3 at 2:30 PM" in clinic time
   providerId: string | null;
   providerName: string | null;
+  nexProviderId?: string;
+  nexOperatoryId?: string;
 }
 
 /** db or a transaction: queries inside a booking transaction must use the same connection (no pool deadlock). */
@@ -50,8 +54,16 @@ export async function getAvailability(opts: {
   serviceId?: string | null;
   providerId?: string | null;
   excludeAppointmentId?: string;
+  callId?: string;
+  skipLivePms?: boolean;
 }, q: Q = db): Promise<Slot[]> {
   const clinic = await getClinic(opts.clinicId, q);
+  if (q === db && !opts.skipLivePms && isLiveNexhealthClinic(clinic)) {
+    const r = await getNexAvailableSlots(clinic, {
+      date: opts.date, days: 7, serviceId: opts.serviceId, providerId: opts.providerId, callId: opts.callId,
+    });
+    return r.slots;
+  }
   const tz = clinic.timezone;
   const duration = await serviceDuration(clinic, opts.serviceId, q);
   const windows = openWindows(clinic.businessHours, opts.date, tz);
@@ -188,8 +200,21 @@ export async function findNextSlots(opts: {
   partOfDay?: "morning" | "afternoon" | "evening" | "any";
   limit?: number;
   excludeAppointmentId?: string;
+  callId?: string;
 }): Promise<Slot[]> {
   const clinic = await getClinic(opts.clinicId);
+  if (isLiveNexhealthClinic(clinic)) {
+    const tz = clinic.timezone;
+    const pod = opts.partOfDay ?? "any";
+    const r = await getNexAvailableSlots(clinic, {
+      fromDate: opts.fromDate, days: opts.days ?? 7, serviceId: opts.serviceId, providerId: opts.providerId, callId: opts.callId,
+    });
+    const filtered = pod === "any" ? r.slots : r.slots.filter((s) => {
+      const h = DateTime.fromISO(s.startAt).setZone(tz).hour;
+      return pod === "morning" ? h < 12 : pod === "afternoon" ? h >= 12 && h < 17 : h >= 17;
+    });
+    return filtered.slice(0, opts.limit ?? 6);
+  }
   const tz = clinic.timezone;
   const limit = opts.limit ?? 6;
   const totalDays = opts.days ?? 14;
@@ -453,8 +478,11 @@ export interface BookInput {
   lastName?: string;
   email?: string;
   startAt: string; // ISO
+  endAt?: string; // optional explicit endAt (e.g. from NexHealth slot)
   serviceId?: string | null;
   providerId?: string | null;
+  nexProviderId?: string;
+  nexOperatoryId?: string;
   reason?: string;
   source: "AI_CALL" | "AI_OUTBOUND" | "SMS" | "STAFF";
   smsConsent?: boolean;
@@ -469,6 +497,104 @@ export interface BookResult {
   appointment: Appointment;
   patientId: string;
   patientCreated: boolean;
+  pendingSync?: boolean;
+  fallbackRequest?: boolean;
+  smsSent?: boolean;
+}
+
+async function resolvePatientForBooking(
+  tx: Q,
+  clinic: Clinic,
+  input: BookInput,
+): Promise<{ patient: Patient; patientCreated: boolean }> {
+  const dob = normalizeDob(input.dateOfBirth);
+  const targetDobHash = dob ? dobHash(dob) : null;
+  let patient: Patient | undefined;
+  let patientCreated = false;
+  if (input.patientId) {
+    patient = await tx.query.patients.findFirst({
+      where: and(eq(schema.patients.id, input.patientId), eq(schema.patients.clinicId, clinic.id)),
+    });
+  }
+  if (!patient) {
+    const lookup = await findPatientForPhone(
+      clinic.id,
+      input.patientPhone,
+      { firstName: input.firstName, lastName: input.lastName, dobHash: targetDobHash },
+      tx,
+    );
+    if (lookup.kind === "ambiguous") {
+      throw badRequest("Ask for the last name and date of birth to tell the people on this number apart.");
+    }
+    if (lookup.kind === "match") {
+      patient = lookup.patient;
+    } else {
+      patient = await createPatient(clinic.id, input.patientPhone, {
+        firstName: input.firstName,
+        lastName: input.lastName,
+        email: input.email,
+        smsConsent: input.smsConsent,
+        callConsent: input.callConsent,
+        dateOfBirth: input.dateOfBirth,
+        insurance: input.insurance,
+        consentSource: input.source,
+      }, tx);
+      patientCreated = true;
+    }
+  }
+  if (!patientCreated && input.allowEditExisting !== false) {
+    const patch: Partial<Patient> = {};
+    if (input.firstName && !patient.firstName) patch.firstName = input.firstName;
+    if (input.lastName && !patient.lastName) patch.lastName = input.lastName;
+    if (input.email && !patient.email) patch.email = input.email;
+    if (input.smsConsent !== undefined && !patient.smsConsent) patch.smsConsent = input.smsConsent;
+    if (input.callConsent === true && !patient.callConsent) {
+      patch.callConsent = true;
+      patch.callConsentAt = new Date();
+      patch.callConsentSource = input.source;
+      patch.callOptOut = false;
+    }
+    if (dob && !patient.dobHash) { patch.dobHash = targetDobHash!; patch.dobEnc = encrypt(dob); }
+    if (input.insurance) patch.insuranceEnc = encrypt(input.insurance.slice(0, 200));
+    if (Object.keys(patch).length) {
+      const [updated] = await tx.update(schema.patients).set(patch).where(eq(schema.patients.id, patient.id)).returning();
+      patient = updated;
+    }
+  }
+  return { patient, patientCreated };
+}
+
+async function assertNoPatientOverlap(
+  tx: Q,
+  clinicId: string,
+  patientId: string,
+  startAt: Date,
+  endAt: Date,
+  excludeId?: string,
+): Promise<void> {
+  const samePatientActive = await tx.query.appointments.findMany({
+    where: and(
+      eq(schema.appointments.clinicId, clinicId),
+      eq(schema.appointments.patientId, patientId),
+      inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"]),
+    ),
+    columns: { id: true, startAt: true, endAt: true },
+  });
+  const dup = samePatientActive.find((a) => a.id !== excludeId && overlaps(startAt, endAt, a.startAt, a.endAt));
+  if (dup) throw new HttpError(409, "You already have an appointment at that time.");
+}
+
+async function notifyNewBooking(clinic: Clinic, appt: Appointment, rescheduledFromId?: string, suffix?: string) {
+  const when = speakable(appt.startAt, clinic.timezone);
+  try {
+    await notifyClinic(
+      clinic.id,
+      "NEW_BOOKING",
+      rescheduledFromId ? "Appointment rescheduled" : "New appointment booked",
+      `${rescheduledFromId ? "Rescheduled" : "Booked"} by AI for ${when}.${suffix ? ` ${suffix}` : " Open the app for details."}`,
+      `/appointments/${appt.id}`,
+    );
+  } catch (e) { console.error("[post-commit notify]", (e as Error).message); }
 }
 
 /** Book a slot. Serialized per clinic with an advisory lock so two callers can't take the same slot. */
@@ -478,6 +604,155 @@ export async function bookAppointment(input: BookInput): Promise<BookResult> {
   if (!start.isValid) throw badRequest("Invalid startAt");
   const localDate = start.setZone(clinic.timezone).toISODate()!;
 
+  if (isLiveNexhealthClinic(clinic)) {
+    const startDate = start.toUTC().toJSDate();
+    const durationMin = await serviceDuration(clinic, input.serviceId);
+    const parsedEnd = input.endAt ? DateTime.fromISO(input.endAt) : null;
+    const endDate = parsedEnd?.isValid ? parsedEnd.toUTC().toJSDate() : start.plus({ minutes: durationMin }).toUTC().toJSDate();
+    if (endDate <= startDate) throw badRequest("Invalid appointment end time");
+
+    let resolvedProviderId = input.providerId ?? null;
+    if (!resolvedProviderId && input.nexProviderId) {
+      const hit = Object.entries(clinic.pmsProviderMap ?? {}).find(([, nex]) => String(nex) === String(input.nexProviderId));
+      if (hit) resolvedProviderId = hit[0];
+    }
+
+    const prep = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${clinic.id}:nex:${localDate}`}, 0))`);
+      const { patient, patientCreated } = await resolvePatientForBooking(tx, clinic, input);
+      await assertNoPatientOverlap(tx, clinic.id, patient.id, startDate, endDate, input.rescheduledFromId);
+
+      // Respect manual blocks and concurrent PENDING_SYNC bookings on the same slot
+      const blocks = await tx.query.providerBlocks.findMany({
+        where: and(
+          eq(schema.providerBlocks.clinicId, clinic.id),
+          lt(schema.providerBlocks.startAt, endDate),
+          gte(schema.providerBlocks.endAt, startDate),
+        ),
+      });
+      if (blocks.some((b) => b.providerId === null || (resolvedProviderId && b.providerId === resolvedProviderId))) {
+        throw new HttpError(409, "That time is no longer available");
+      }
+      if (resolvedProviderId) {
+        const pendingSameProv = await tx.query.appointments.findFirst({
+          where: and(
+            eq(schema.appointments.clinicId, clinic.id),
+            eq(schema.appointments.providerId, resolvedProviderId),
+            eq(schema.appointments.pmsSyncStatus, "PENDING_SYNC"),
+            inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"]),
+            lt(schema.appointments.startAt, endDate),
+            gte(schema.appointments.endAt, startDate),
+          ),
+          columns: { id: true },
+        });
+        if (pendingSameProv && pendingSameProv.id !== input.rescheduledFromId) {
+          throw new HttpError(409, "That time is no longer available");
+        }
+      }
+
+      const [created] = await tx.insert(schema.appointments).values({
+        clinicId: clinic.id,
+        patientId: patient.id,
+        providerId: resolvedProviderId,
+        serviceId: input.serviceId ?? null,
+        startAt: startDate,
+        endAt: endDate,
+        source: input.source,
+        reason: input.reason?.slice(0, 200),
+        rescheduledFromId: input.rescheduledFromId,
+        pmsSyncStatus: "PENDING_SYNC",
+      }).returning();
+      return { created, patient, patientCreated };
+    });
+
+    const svc = input.serviceId
+      ? await db.query.services.findFirst({ where: eq(schema.services.id, input.serviceId), columns: { name: true } })
+      : null;
+
+    try {
+      const nexRes = await pushNexhealthAppointment(
+        clinic,
+        { ...prep.created, service: svc ?? null },
+        prep.patient,
+        { nexProviderId: input.nexProviderId, nexOperatoryId: input.nexOperatoryId },
+      );
+      if (input.rescheduledFromId) {
+        const oldAppt = await db.query.appointments.findFirst({
+          where: and(eq(schema.appointments.id, input.rescheduledFromId), eq(schema.appointments.clinicId, clinic.id)),
+        });
+        await db
+          .update(schema.appointments)
+          .set({ status: "RESCHEDULED", statusChangedAt: new Date() })
+          .where(and(eq(schema.appointments.id, input.rescheduledFromId), eq(schema.appointments.clinicId, clinic.id)));
+        await cancelOpenTasks(input.rescheduledFromId);
+        if (oldAppt?.pmsAppointmentId) queueNexhealthCancel(clinic, oldAppt.pmsAppointmentId);
+      }
+
+      const fresh = (await db.query.appointments.findFirst({ where: eq(schema.appointments.id, prep.created.id) })) ?? prep.created;
+      if (input.source !== "STAFF") {
+        await notifyNewBooking(
+          clinic,
+          fresh,
+          input.rescheduledFromId,
+          nexRes.foreignId ? undefined : "Syncing with practice software.",
+        );
+      }
+
+      if (nexRes.foreignId) {
+        let smsSent = false;
+        try {
+          const [claimed] = await db
+            .update(schema.appointments)
+            .set({ confirmationSmsSentAt: new Date() })
+            .where(and(eq(schema.appointments.id, fresh.id), isNull(schema.appointments.confirmationSmsSentAt)))
+            .returning();
+          if (claimed) {
+            const r = await sendSms(clinic, prep.patient, await bookedText(clinic, prep.patient, fresh), "BOOKED", { appointmentId: fresh.id });
+            smsSent = r.sent;
+          }
+        } catch (e) { console.error("[post-commit sms]", (e as Error).message); }
+        return { appointment: fresh, patientId: prep.patient.id, patientCreated: prep.patientCreated, pendingSync: false, fallbackRequest: false, smsSent };
+      }
+
+      // Confirmation SMS waits for NexHealth webhook `.complete` (or 15-min safety net)
+      return { appointment: fresh, patientId: prep.patient.id, patientCreated: prep.patientCreated, pendingSync: true, fallbackRequest: false, smsSent: false };
+    } catch (e) {
+      if (e instanceof NexhealthError && e.code === "SLOT_TAKEN") {
+        await db.delete(schema.appointments).where(eq(schema.appointments.id, prep.created.id)).catch(() => {});
+        throw new HttpError(409, "That time is no longer available");
+      }
+      // Graceful degradation per doc: fall back to request mode and alert front desk
+      const msg = scrub((e as Error).message).slice(0, 300);
+      const [fallbackRow] = await db
+        .update(schema.appointments)
+        .set({ pmsSyncStatus: "FAILED", pmsError: msg })
+        .where(eq(schema.appointments.id, prep.created.id))
+        .returning();
+      if (input.rescheduledFromId) {
+        await db
+          .update(schema.appointments)
+          .set({ status: "RESCHEDULED", statusChangedAt: new Date() })
+          .where(and(eq(schema.appointments.id, input.rescheduledFromId), eq(schema.appointments.clinicId, clinic.id)));
+        await cancelOpenTasks(input.rescheduledFromId);
+      }
+      await notifyClinic(
+        clinic.id,
+        "PMS_SYNC_FAILED",
+        "Booking request needs manual confirmation",
+        "NexHealth did not respond in time. A booking request was saved — open Appointments to add it to your PMS and confirm with the patient.",
+        `/appointments/${prep.created.id}`,
+      ).catch(() => {});
+      return {
+        appointment: fallbackRow ?? prep.created,
+        patientId: prep.patient.id,
+        patientCreated: prep.patientCreated,
+        pendingSync: false,
+        fallbackRequest: true,
+        smsSent: false,
+      };
+    }
+  }
+
   const appt = await db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${clinic.id}:${input.providerId ?? "any"}:${localDate}`}, 0))`);
     const free = await getAvailability({
@@ -486,78 +761,13 @@ export async function bookAppointment(input: BookInput): Promise<BookResult> {
       serviceId: input.serviceId,
       providerId: input.providerId,
       excludeAppointmentId: input.rescheduledFromId,
+      skipLivePms: true,
     }, tx);
     const slot = free.find((s) => Date.parse(s.startAt) === start.toMillis());
     if (!slot) throw new HttpError(409, "That time is no longer available");
 
-    const dob = normalizeDob(input.dateOfBirth);
-    const targetDobHash = dob ? dobHash(dob) : null;
-    let patient: Patient | undefined;
-    let patientCreated = false;
-    if (input.patientId) {
-      patient = await tx.query.patients.findFirst({
-        where: and(eq(schema.patients.id, input.patientId), eq(schema.patients.clinicId, clinic.id)),
-      });
-    }
-    if (!patient) {
-      const lookup = await findPatientForPhone(
-        clinic.id,
-        input.patientPhone,
-        { firstName: input.firstName, lastName: input.lastName, dobHash: targetDobHash },
-        tx,
-      );
-      if (lookup.kind === "ambiguous") {
-        throw badRequest("Ask for the last name and date of birth to tell the people on this number apart.");
-      }
-      if (lookup.kind === "match") {
-        patient = lookup.patient;
-      } else {
-        patient = await createPatient(clinic.id, input.patientPhone, {
-          firstName: input.firstName,
-          lastName: input.lastName,
-          email: input.email,
-          smsConsent: input.smsConsent,
-          callConsent: input.callConsent,
-          dateOfBirth: input.dateOfBirth,
-          insurance: input.insurance,
-          consentSource: input.source,
-        }, tx);
-        patientCreated = true;
-      }
-    }
-    if (!patientCreated && input.allowEditExisting !== false) {
-      const patch: Partial<Patient> = {};
-      if (input.firstName && !patient.firstName) patch.firstName = input.firstName;
-      if (input.lastName && !patient.lastName) patch.lastName = input.lastName;
-      if (input.email && !patient.email) patch.email = input.email;
-      if (input.smsConsent !== undefined && !patient.smsConsent) patch.smsConsent = input.smsConsent;
-      if (input.callConsent === true && !patient.callConsent) {
-        patch.callConsent = true;
-        patch.callConsentAt = new Date();
-        patch.callConsentSource = input.source;
-        patch.callOptOut = false;
-      }
-      if (dob && !patient.dobHash) { patch.dobHash = targetDobHash!; patch.dobEnc = encrypt(dob); }
-      if (input.insurance) patch.insuranceEnc = encrypt(input.insurance.slice(0, 200));
-      if (Object.keys(patch).length) {
-        const [updated] = await tx.update(schema.patients).set(patch).where(eq(schema.patients.id, patient.id)).returning();
-        patient = updated;
-      }
-    }
-
-    // S-7: reject overlapping active booking for the same patient
-    const samePatientActive = await tx.query.appointments.findMany({
-      where: and(
-        eq(schema.appointments.clinicId, clinic.id),
-        eq(schema.appointments.patientId, patient.id),
-        inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"]),
-      ),
-      columns: { id: true, startAt: true, endAt: true },
-    });
-    const dup = samePatientActive.find((a) =>
-      a.id !== input.rescheduledFromId && overlaps(new Date(slot.startAt), new Date(slot.endAt), a.startAt, a.endAt),
-    );
-    if (dup) throw new HttpError(409, "You already have an appointment at that time.");
+    const { patient, patientCreated } = await resolvePatientForBooking(tx, clinic, input);
+    await assertNoPatientOverlap(tx, clinic.id, patient.id, new Date(slot.startAt), new Date(slot.endAt), input.rescheduledFromId);
 
     if (input.rescheduledFromId) {
       await tx
@@ -584,26 +794,19 @@ export async function bookAppointment(input: BookInput): Promise<BookResult> {
     return { created, patient, patientCreated };
   });
 
-  const when = speakable(appt.created.startAt, clinic.timezone);
   // S-10: post-commit side effects must never fail the committed booking response
   if (input.source !== "STAFF") {
-    try {
-      await notifyClinic(
-        clinic.id,
-        "NEW_BOOKING",
-        input.rescheduledFromId ? "Appointment rescheduled" : "New appointment booked",
-        `${input.rescheduledFromId ? "Rescheduled" : "Booked"} by AI for ${when}. Open the app for details.`,
-        `/appointments/${appt.created.id}`,
-      );
-    } catch (e) { console.error("[post-commit notify]", (e as Error).message); }
+    await notifyNewBooking(clinic, appt.created, input.rescheduledFromId);
   }
+  let smsSent = false;
   try {
-    await sendSms(clinic, appt.patient, await bookedText(clinic, appt.patient, appt.created), "BOOKED");
+    const r = await sendSms(clinic, appt.patient, await bookedText(clinic, appt.patient, appt.created), "BOOKED");
+    smsSent = r.sent;
   } catch (e) { console.error("[post-commit sms]", (e as Error).message); }
   try {
     queuePmsPush(clinic, appt.created.id, input.rescheduledFromId);
   } catch (e) { console.error("[post-commit pms]", (e as Error).message); }
-  return { appointment: appt.created, patientId: appt.patient.id, patientCreated: appt.patientCreated };
+  return { appointment: appt.created, patientId: appt.patient.id, patientCreated: appt.patientCreated, pendingSync: false, fallbackRequest: false, smsSent };
 }
 
 export async function cancelOpenTasks(appointmentId: string, tx: Pick<typeof db, "update"> = db) {
@@ -635,6 +838,7 @@ export async function setAppointmentStatus(
   if (status === "CANCELLED") await cancelOpenTasks(appointmentId);
   if (status === "CANCELLED") {
     queuePmsPush(clinic, appointmentId);
+    queueNexhealthCancel(clinic, existing.pmsAppointmentId);
     const apptDate = DateTime.fromJSDate(appt.startAt, { zone: clinic.timezone }).toISODate();
     const waiting = await db.query.waitlist.findFirst({
       where: and(eq(schema.waitlist.clinicId, clinicId), eq(schema.waitlist.status, "WAITING")),

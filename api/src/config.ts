@@ -40,6 +40,14 @@ export const config = {
     // Ours, from Open Dental's Developer Portal (vendor.relations@opendental.com). Each office adds its own customer key.
     developerKey: process.env.OPEN_DENTAL_DEVELOPER_KEY ?? "",
   },
+  nexhealth: {
+    apiUrl: (process.env.NEXHEALTH_API_URL || process.env.NEX_BASE_URL || "https://nexhealth.info").replace(/\/$/, ""),
+    apiKey: process.env.NEXHEALTH_API_KEY || process.env.NEX_API_KEY || "",
+    apiVersion: process.env.NEXHEALTH_API_VERSION || process.env.NEX_API_VERSION || "v3.0.0",
+    webhookSecret: process.env.NEXHEALTH_WEBHOOK_SECRET || process.env.NEX_WEBHOOK_SECRET || "",
+    webhookEndpointId: process.env.NEXHEALTH_WEBHOOK_ENDPOINT_ID || process.env.NEX_WEBHOOK_ENDPOINT_ID || "",
+    callTimeoutMs: Number(process.env.NEXHEALTH_CALL_TIMEOUT_MS ?? 5000),
+  },
   // Razorpay Subscriptions (for Indian businesses billing US clinics in USD; settles in INR).
   // Create one monthly plan per tier in the Razorpay dashboard (currency USD) and paste the plan IDs here.
   razorpay: {

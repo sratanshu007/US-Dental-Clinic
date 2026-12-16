@@ -14,6 +14,7 @@ import { publicUser } from "./auth";
 import { newPassword } from "../lib/password";
 import { usageSummary } from "../services/billing";
 import { planOf } from "../services/plans";
+import { listInstitutions } from "../services/nexhealth";
 
 export const adminRouter = Router();
 adminRouter.use(requireAuth, requireRole("SUPER_ADMIN"), requireAdminMfa);
@@ -46,6 +47,7 @@ adminRouter.get("/clinics", ah(async (_req, res) => {
     return {
       id: c.id, name: c.name, aiPhoneNumber: c.aiPhoneNumber, timezone: c.timezone, active: c.active, aiEnabled: c.aiEnabled,
       createdAt: c.createdAt, plan: c.plan, billingStatus: c.billingStatus, pmsType: c.pmsType, pmsSyncError: c.pmsSyncError,
+      pmsSubdomain: c.pmsSubdomain, pmsLocationId: c.pmsLocationId, pmsSyncEnabled: c.pmsSyncEnabled,
       thisMonth: { calls: Number(u?.calls ?? 0), minutes: Math.round(Number(u?.seconds ?? 0) / 60), aiBookings: Number(b?.n ?? 0) },
     };
   }));
@@ -61,6 +63,9 @@ adminRouter.post("/clinics", ah(async (req, res) => {
     owner: z.object({ name: z.string().min(1).max(100), email: z.string().email().max(200), password: newPassword }),
     plan: z.enum(["STARTER", "GROWTH", "PRO"]).default("GROWTH"),
     billingStatus: z.enum(["TRIAL", "MANUAL", "ACTIVE"]).default("TRIAL"),
+    pmsType: z.enum(["NONE", "OPEN_DENTAL", "NEXHEALTH"]).default("NONE"),
+    pmsSubdomain: z.string().trim().max(120).optional(),
+    pmsLocationId: z.string().trim().max(80).optional(),
   }).parse(req.body);
   const phone = normalizeUsPhone(b.aiPhoneNumber);
   if (!phone) throw badRequest("Invalid AI phone number");
@@ -71,6 +76,7 @@ adminRouter.post("/clinics", ah(async (req, res) => {
     const [clinic] = await tx.insert(schema.clinics).values({
       name: b.name, aiPhoneNumber: phone, timezone: b.timezone, address: b.address, transferNumber: transfer,
       businessHours: DEFAULT_HOURS, plan: b.plan, billingStatus: b.billingStatus,
+      pmsType: b.pmsType, pmsSubdomain: b.pmsSubdomain || null, pmsLocationId: b.pmsLocationId || null,
     }).returning();
     const [owner] = await tx.insert(schema.users).values({
       clinicId: clinic.id, email: b.owner.email.toLowerCase(), name: b.owner.name, role: "CLINIC_OWNER",
@@ -96,6 +102,10 @@ adminRouter.patch("/clinics/:id", ah(async (req, res) => {
     minutesIncluded: z.number().int().min(0).nullable().optional(),
     overageCentsPerMin: z.number().int().min(0).max(500).optional(),
     billingEmail: z.string().email().nullable().optional(),
+    pmsType: z.enum(["NONE", "OPEN_DENTAL", "NEXHEALTH"]).optional(),
+    pmsSubdomain: z.string().trim().max(120).nullable().optional(),
+    pmsLocationId: z.string().trim().max(80).nullable().optional(),
+    pmsSyncEnabled: z.boolean().optional(),
   }).parse(req.body);
   if (b.aiPhoneNumber) {
     const p = normalizeUsPhone(b.aiPhoneNumber);
@@ -162,4 +172,12 @@ adminRouter.get("/tasks", ah(async (_req, res) => {
     .from(schema.outboundTasks)
     .groupBy(schema.outboundTasks.status, schema.outboundTasks.purpose);
   res.json(rows);
+}));
+
+adminRouter.get("/nexhealth/institutions", ah(async (_req, res) => {
+  try {
+    res.json({ ok: true, institutions: await listInstitutions() });
+  } catch (e) {
+    res.json({ ok: false, error: (e as Error).message, institutions: [] });
+  }
 }));

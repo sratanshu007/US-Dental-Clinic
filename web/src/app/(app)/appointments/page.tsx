@@ -95,6 +95,20 @@ function Appointments() {
     await waitlist.reload();
   }
 
+  async function retryPms(id: string) {
+    setBusyId(id);
+    setError(null);
+    try {
+      const r = await api<any>(`/api/integrations/pms/push/${id}`, { method: "POST" });
+      if (!r.ok) throw new Error(r.error || "PMS retry failed");
+      await list.reload();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   if (!settings.data || !date) return <Loading />;
   const { services, providers } = settings.data;
   const activeProviders = (providers as any[]).filter((p) => p.active);
@@ -266,7 +280,17 @@ function Appointments() {
                       <td>{a.service?.name ?? <span className="muted">{a.reason ?? "—"}</span>}</td>
                       <td>{a.provider?.name ?? "—"}</td>
                       <td><span className="small">{a.source === "STAFF" ? "Staff" : a.source === "SMS" ? "Text" : "AI"}</span></td>
-                      <td><Badge value={a.status} /></td>
+                      <td>
+                        <Badge value={a.status} />
+                        {a.pmsSyncStatus === "PENDING_SYNC" && <div className="small muted">Syncing to PMS…</div>}
+                        {a.pmsSyncStatus === "CONFIRMED" && a.pmsForeignId && <div className="small" style={{ color: "#15803d" }}>PMS #{a.pmsForeignId}</div>}
+                        {(a.pmsSyncStatus === "FAILED" || a.pmsSyncStatus === "TIMED_OUT") && (
+                          <div className="small" style={{ color: "#b91c1c" }} title={a.pmsError || "Sync failed"}>
+                            PMS failed{" "}
+                            <button type="button" className="small link" disabled={busyId === a.id} onClick={() => retryPms(a.id)}>Retry</button>
+                          </div>
+                        )}
+                      </td>
                       <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                         {open && (
                           <div className="row" style={{ justifyContent: "flex-end", gap: 6 }}>

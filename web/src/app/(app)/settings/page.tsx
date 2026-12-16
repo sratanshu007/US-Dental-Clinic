@@ -130,7 +130,7 @@ export default function Settings() {
 
       {tab === "Services & dentists" && isOwner && <ServicesAndProviders data={data} reload={reload} />}
       {tab === "Plan & billing" && isOwner && <Billing />}
-      {tab === "Practice software" && isOwner && <PracticeSoftware providers={data.providers} />}
+      {tab === "Practice software" && isOwner && <PracticeSoftware providers={data.providers} services={data.services} />}
 
       {tab === "Follow-ups & texts" && isOwner && (
         <div className="card">
@@ -352,7 +352,7 @@ function Billing() {
             <label key={k} className="check" style={{ display: "flex", alignItems: "flex-start", gap: 8, padding: "8px 0", borderBottom: "1px solid #eee" }}>
               <input type="radio" name="plan" checked={plan === k} onChange={() => setPlan(k)} />
               <span><b>{p.name}</b> — {money(p.priceCents)}/month · {p.minutes.toLocaleString()} min · {p.maxProviders ?? "unlimited"} dentists
-                <div className="small muted">{[p.allHours ? "24/7" : "after-hours + overflow", p.noShowCalls && "no-show rebooking", p.feedback && "feedback calls", p.recall && "recall calls", p.reviewLinks && "Google review requests", p.crm && "CRM", p.pmsSync && "Open Dental sync", p.spanish && "Spanish", p.maxExtraNumbers && `${p.maxExtraNumbers} extra numbers`, p.prioritySupport && "priority support"].filter(Boolean).join(" · ")}</div>
+                <div className="small muted">{[p.allHours ? "24/7" : "after-hours + overflow", p.noShowCalls && "no-show rebooking", p.feedback && "feedback calls", p.recall && "recall calls", p.reviewLinks && "Google review requests", p.crm && "CRM", p.pmsSync && "PMS sync", p.spanish && "Spanish", p.maxExtraNumbers && `${p.maxExtraNumbers} extra numbers`, p.prioritySupport && "priority support"].filter(Boolean).join(" · ")}</div>
               </span>
             </label>
           );
@@ -374,48 +374,253 @@ function Billing() {
   );
 }
 
-function PracticeSoftware({ providers }: { providers: any[] }) {
+function PracticeSoftware({ providers, services }: { providers: any[]; services: any[] }) {
   const { data, error, reload } = useApi<any>("/api/integrations/pms");
   const [form, setForm] = useState<any>(null);
   const [lists, setLists] = useState<any>(null);
+  const [institutions, setInstitutions] = useState<any[] | null>(null);
+  const [syncStatus, setSyncStatus] = useState<any>(null);
+  const [regInfo, setRegInfo] = useState<{ endpointId: string; secretKey: string | null; targetUrl: string } | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const isSuperAdmin = session.user?.role === "SUPER_ADMIN";
+
   useEffect(() => {
-    if (data) setForm({ type: data.type, customerKey: "", clinicNum: data.clinicNum ?? "", operatoryNum: data.operatoryNum ?? "", providerMap: { ...data.providerMap } });
+    if (data) {
+      setForm({
+        type: data.type,
+        customerKey: "",
+        clinicNum: data.clinicNum ?? "",
+        operatoryNum: data.operatoryNum ?? "",
+        providerMap: Object.fromEntries(Object.entries(data.providerMap ?? {}).map(([k, v]) => [k, String(v)])),
+        subdomain: data.subdomain ?? "",
+        locationId: data.locationId ?? "",
+        operatoryId: data.operatoryId ?? "",
+        syncEnabled: !!data.syncEnabled,
+        serviceMap: { ...(data.serviceMap ?? {}) },
+      });
+      if (data.masterCache) setLists((prev: any) => prev ?? data.masterCache);
+    }
   }, [data]);
+
   if (!data || !form) return error ? <ErrorBox error={error} /> : <Loading />;
   const run = async (fn: () => Promise<void>) => { setErr(null); setMsg(null); try { await fn(); } catch (e: any) { setErr(e.message); } };
-  const save = () => run(async () => {
-    await api("/api/integrations/pms", { method: "PUT", body: {
-      type: form.type, ...(form.customerKey ? { customerKey: form.customerKey } : {}),
-      clinicNum: form.clinicNum ? Number(form.clinicNum) : null, operatoryNum: form.operatoryNum ? Number(form.operatoryNum) : null,
+
+  const buildBody = () => {
+    if (form.type === "NEXHEALTH") {
+      return {
+        type: "NEXHEALTH",
+        subdomain: form.subdomain.trim() || null,
+        locationId: form.locationId.trim() || null,
+        operatoryId: form.operatoryId.trim() || null,
+        syncEnabled: !!form.syncEnabled,
+        providerMap: Object.fromEntries(Object.entries(form.providerMap).filter(([, v]) => v).map(([k, v]) => [k, String(v)])),
+        serviceMap: Object.fromEntries(Object.entries(form.serviceMap).filter(([, v]) => v).map(([k, v]) => [k, String(v)])),
+      };
+    }
+    return {
+      type: form.type,
+      ...(form.customerKey ? { customerKey: form.customerKey } : {}),
+      clinicNum: form.clinicNum ? Number(form.clinicNum) : null,
+      operatoryNum: form.operatoryNum ? Number(form.operatoryNum) : null,
       providerMap: Object.fromEntries(Object.entries(form.providerMap).filter(([, v]) => v).map(([k, v]) => [k, Number(v)])),
-    } });
-    setMsg("Saved"); reload();
+    };
+  };
+
+  const save = () => run(async () => {
+    await api("/api/integrations/pms", { method: "PUT", body: buildBody() });
+    setMsg("Saved PMS settings."); reload();
   });
+
   const test = () => run(async () => {
+    await api("/api/integrations/pms", { method: "PUT", body: buildBody() });
     const r = await api<any>("/api/integrations/pms/test", { method: "POST" });
     if (!r.ok) throw new Error(r.error);
-    setLists(r); setMsg(`Connected: ${r.providers.length} providers, ${r.operatories.length} operatories found.`);
+    setLists(r);
+    if (r.syncStatus) setSyncStatus(r.syncStatus);
+    if (r.mode === "NEXHEALTH") {
+      setMsg(`Connected to NexHealth (${r.syncStatus?.active ? "Synchronizer active" : "Check sync status"}): ${(r.providers ?? []).length} dentists, ${(r.appointmentTypes ?? []).length} types, ${(r.operatories ?? []).length} operatories.`);
+    } else {
+      setMsg(`Connected: ${r.providers.length} providers, ${r.operatories.length} operatories found.`);
+    }
+    reload();
   });
+
   const sync = () => run(async () => {
+    await api("/api/integrations/pms", { method: "PUT", body: buildBody() });
     const r = await api<any>("/api/integrations/pms/sync", { method: "POST" });
     if (!r.ok) throw new Error(r.error);
-    setMsg(`Synced: ${r.busyAppointments} Open Dental appointments are blocking times.`); reload();
+    if (r.mode === "NEXHEALTH") {
+      setLists(r.master);
+      const wh = r.webhook?.subscribed ? "Webhook subscribed." : `Webhook pending: ${r.webhook?.reason ?? "configure endpoint ID"}`;
+      setMsg(`Master cache refreshed (${(r.master?.providers ?? []).length} dentists, ${(r.master?.appointmentTypes ?? []).length} types). ${wh}`);
+    } else {
+      setMsg(`Synced: ${r.busyAppointments} Open Dental appointments are blocking times.`);
+    }
+    reload();
   });
-  if (!data.allowed) return <div className="card">Open Dental sync is included in the Growth and Pro plans.</div>;
+
+  const loadInstitutions = () => run(async () => {
+    const r = await api<any>("/api/integrations/pms/nexhealth/institutions");
+    if (!r.ok) throw new Error(r.error);
+    setInstitutions(r.institutions ?? []);
+    setMsg(`Loaded ${(r.institutions ?? []).length} institution(s) from NexHealth portal.`);
+  });
+
+  const registerWebhook = () => run(async () => {
+    const r = await api<any>("/api/integrations/pms/nexhealth/webhook-register", { method: "POST" });
+    if (!r.ok) throw new Error(r.error);
+    setRegInfo({ endpointId: r.endpointId, secretKey: r.secretKey, targetUrl: r.targetUrl });
+    setMsg(`Registered NexHealth webhook endpoint #${r.endpointId}. Save the secret into .env!`);
+    reload();
+  });
+
+  if (!data.allowed) return <div className="card">Practice software sync (Open Dental & NexHealth) is included in the Growth and Pro plans.</div>;
+
+  const nexProviders = (lists?.providers ?? []) as Array<{ id: string; name: string }>;
+  const nexTypes = (lists?.appointmentTypes ?? []) as Array<{ id: string; name: string; minutes?: number }>;
+  const nexOps = (lists?.operatories ?? []) as Array<{ id: string; name: string }>;
+
   return (
     <div className="card">
-      <h2>Open Dental</h2>
-      <p className="muted" style={{ marginTop: 0 }}>Every few minutes the AI reads your Open Dental schedule (times only) so it never double-books, and every AI booking, reschedule and cancellation is written into Open Dental.</p>
+      <h2>Practice software (PMS Sync)</h2>
+      <p className="muted" style={{ marginTop: 0 }}>
+        Connect your dental PMS directly (Open Dental eConnector) or via NexHealth (Dentrix, Eaglesoft, Open Dental, Cloud PMS) so the AI checks live openings and writes bookings straight into your calendar.
+      </p>
       {msg && <div className="ok">{msg}</div>}
       <ErrorBox error={err ?? data.error} />
-      <div className="field" style={{ maxWidth: 320 }}><label>Practice software</label>
+      <div className="field" style={{ maxWidth: 420 }}><label>Practice software</label>
         <select value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })}>
           <option value="NONE">None (use the built-in calendar only)</option>
-          <option value="OPEN_DENTAL">Open Dental</option>
+          <option value="NEXHEALTH">NexHealth (Dentrix, Eaglesoft, Open Dental, Cloud PMS)</option>
+          <option value="OPEN_DENTAL">Open Dental (Direct eConnector)</option>
         </select>
       </div>
+
+      {form.type === "NEXHEALTH" && (
+        <>
+          {!data.nexhealthConfigured && (
+            <div className="alert" style={{ marginBottom: 12 }}>
+              Account-level <code>NEXHEALTH_API_KEY</code> is not set in the API environment yet. Save it in <code>api/.env</code> before testing live calls.
+            </div>
+          )}
+
+          {data.usage && (
+            <div className="row" style={{ gap: 10, marginBottom: 12, padding: "8px 12px", background: "#f8fafc", borderRadius: 8, border: "1px solid #e2e8f0" }}>
+              <span className="small"><b>This month NexHealth usage:</b> {data.usage.apiCalls} API call(s) · {data.usage.webhooks} webhook(s) · {data.usage.failedCalls} error(s) · Est. <b>{money(data.usage.costCents)}</b></span>
+            </div>
+          )}
+
+          <div className="row" style={{ marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
+            <button type="button" onClick={loadInstitutions} disabled={!data.nexhealthConfigured}>Load institutions from NexHealth portal</button>
+            {isSuperAdmin && !data.webhookEndpointConfigured && (
+              <button type="button" onClick={registerWebhook} disabled={!data.nexhealthConfigured}>Register webhook endpoint</button>
+            )}
+          </div>
+
+          {regInfo && (
+            <div className="ok" style={{ marginBottom: 12 }}>
+              <b>Webhook endpoint created ({regInfo.targetUrl}):</b><br />
+              <code>NEXHEALTH_WEBHOOK_ENDPOINT_ID={regInfo.endpointId}</code><br />
+              {regInfo.secretKey && <><code>NEXHEALTH_WEBHOOK_SECRET={regInfo.secretKey}</code> (copy this once into <code>api/.env</code>)</>}
+            </div>
+          )}
+
+          {institutions && (
+            <div className="field" style={{ maxWidth: 520, marginBottom: 12 }}>
+              <label>Pick from your NexHealth portal institutions</label>
+              <select
+                value={form.subdomain && form.locationId ? `${form.subdomain}::${form.locationId}` : ""}
+                onChange={(e) => {
+                  const [sub, loc] = e.target.value.split("::");
+                  if (sub && loc) setForm({ ...form, subdomain: sub, locationId: loc });
+                }}
+              >
+                <option value="">Choose institution location…</option>
+                {institutions.flatMap((inst: any) =>
+                  (inst.locations?.length ? inst.locations : [{ id: "", name: "No location found" }]).map((loc: any) => (
+                    <option key={`${inst.subdomain}-${loc.id}`} value={loc.id ? `${inst.subdomain}::${loc.id}` : ""}>
+                      {inst.name} ({inst.subdomain}) — {loc.name} #{loc.id}{inst.status ? ` [${inst.status}]` : ""}
+                    </option>
+                  )),
+                )}
+              </select>
+            </div>
+          )}
+
+          <div className="grid k3">
+            <div className="field"><label>NexHealth Subdomain</label><input value={form.subdomain} onChange={(e) => setForm({ ...form, subdomain: e.target.value })} placeholder="e.g. demo_family_dental" /></div>
+            <div className="field"><label>NexHealth Location ID</label><input value={form.locationId} onChange={(e) => setForm({ ...form, locationId: e.target.value })} placeholder="e.g. 12345" /></div>
+            <div className="field"><label>Default Operatory (optional)</label>
+              {nexOps.length > 0 ? (
+                <select value={form.operatoryId} onChange={(e) => setForm({ ...form, operatoryId: e.target.value })}>
+                  <option value="">Auto from slot</option>
+                  {nexOps.map((o) => <option key={o.id} value={o.id}>{o.name} (#{o.id})</option>)}
+                </select>
+              ) : (
+                <input value={form.operatoryId} onChange={(e) => setForm({ ...form, operatoryId: e.target.value })} placeholder="Test to load operatories" />
+              )}
+            </div>
+          </div>
+
+          <div className="field">
+            <label className="check">
+              <input type="checkbox" checked={!!form.syncEnabled} onChange={(e) => setForm({ ...form, syncEnabled: e.target.checked })} />
+              {" "}Enable Live PMS Sync (turn off to use request-only / built-in calendar fallback; turn on after a test booking appears in your PMS)
+            </label>
+          </div>
+
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            <button onClick={save}>Save settings</button>
+            <button onClick={test} disabled={!form.subdomain || !form.locationId}>Test & Load PMS Data</button>
+            <button onClick={sync} disabled={!form.subdomain || !form.locationId}>Refresh Cache & Subscribe Webhook</button>
+          </div>
+
+          {syncStatus && (
+            <p className="small" style={{ marginTop: 10 }}>
+              Synchronizer status: <b>{syncStatus.active ? "Active" : "Waiting / Inactive"}</b>
+            </p>
+          )}
+
+          <h3 style={{ marginTop: 18 }}>Match your dentists</h3>
+          <table><tbody>
+            {providers.map((p) => (
+              <tr key={p.id}><td style={{ width: 240 }}>{p.name}</td><td>
+                {nexProviders.length > 0 ? (
+                  <select value={form.providerMap[p.id] ?? ""} onChange={(e) => setForm({ ...form, providerMap: { ...form.providerMap, [p.id]: e.target.value } })}>
+                    <option value="">Not linked</option>
+                    {nexProviders.map((x) => <option key={x.id} value={x.id}>{x.name} (#{x.id})</option>)}
+                  </select>
+                ) : (
+                  <input value={form.providerMap[p.id] ?? ""} onChange={(e) => setForm({ ...form, providerMap: { ...form.providerMap, [p.id]: e.target.value } })} placeholder="NexHealth Provider ID" style={{ width: 180 }} />
+                )}
+              </td></tr>
+            ))}
+          </tbody></table>
+
+          <h3 style={{ marginTop: 18 }}>Match your services (Appointment Types)</h3>
+          <table><tbody>
+            {services.map((s) => (
+              <tr key={s.id}><td style={{ width: 240 }}>{s.name} ({s.durationMin}m)</td><td>
+                {nexTypes.length > 0 ? (
+                  <select value={form.serviceMap[s.id] ?? ""} onChange={(e) => setForm({ ...form, serviceMap: { ...form.serviceMap, [s.id]: e.target.value } })}>
+                    <option value="">Not linked</option>
+                    {nexTypes.map((x) => <option key={x.id} value={x.id}>{x.name}{x.minutes ? ` (${x.minutes}m)` : ""} (#{x.id})</option>)}
+                  </select>
+                ) : (
+                  <input value={form.serviceMap[s.id] ?? ""} onChange={(e) => setForm({ ...form, serviceMap: { ...form.serviceMap, [s.id]: e.target.value } })} placeholder="NexHealth Appointment Type ID" style={{ width: 200 }} />
+                )}
+              </td></tr>
+            ))}
+          </tbody></table>
+
+          <button className="primary" style={{ marginTop: 14 }} onClick={save}>Save mapping & settings</button>
+          <p className="small muted" style={{ marginTop: 8 }}>
+            Master cache: {data.lastSyncAt ? fmtDateTime(data.lastSyncAt) : "never"} · Webhook subscription: {data.webhookSubscribedAt ? fmtDateTime(data.webhookSubscribedAt) : "not subscribed yet"}.
+          </p>
+        </>
+      )}
+
       {form.type === "OPEN_DENTAL" && (
         <>
           <div className="field"><label>Customer API key {data.connected && <span className="small muted">(saved — leave empty to keep it)</span>}</label>
@@ -427,7 +632,7 @@ function PracticeSoftware({ providers }: { providers: any[] }) {
           </div>
           <div className="grid k2" style={{ marginTop: 14 }}>
             <div className="field"><label>Operatory for AI bookings</label>
-              {lists ? (
+              {lists?.operatories ? (
                 <select value={form.operatoryNum} onChange={(e) => setForm({ ...form, operatoryNum: e.target.value })}>
                   <option value="">Choose…</option>
                   {lists.operatories.map((o: any) => <option key={o.opNum} value={o.opNum}>{o.name}</option>)}
@@ -440,7 +645,7 @@ function PracticeSoftware({ providers }: { providers: any[] }) {
           <table><tbody>
             {providers.map((p) => (
               <tr key={p.id}><td style={{ width: 220 }}>{p.name}</td><td>
-                {lists ? (
+                {lists?.providers ? (
                   <select value={form.providerMap[p.id] ?? ""} onChange={(e) => setForm({ ...form, providerMap: { ...form.providerMap, [p.id]: e.target.value } })}>
                     <option value="">Not linked</option>
                     {lists.providers.map((x: any) => <option key={x.provNum} value={x.provNum}>{x.name}</option>)}

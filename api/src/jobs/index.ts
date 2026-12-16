@@ -18,6 +18,7 @@ import { alert, scrub } from "../lib/alerts";
 import { billingJob } from "../services/billing";
 import { deleteRecording } from "../services/recordings";
 import { syncAllPms } from "../services/pms";
+import { retryPendingNexhealthWebhooks, runNexhealthMaintenance } from "../services/nexhealth";
 import { reminderText } from "../services/smsText";
 
 const running = new Set<string>();
@@ -289,11 +290,12 @@ export async function dailyReports() {
     if (now < now.set({ ...parseHHMM(clinic.dailyReportTime), second: 0 })) continue;
     const s = await dailySummary(clinic.id, today);
     await db.update(schema.clinics).set({ lastDailyReportDate: today }).where(eq(schema.clinics.id, clinic.id));
+    const pmsNote = clinic.pmsType === "NEXHEALTH" ? ` PMS sync: ${s.pmsAutoSynced} confirmed, ${s.pmsFallbackFailed} fallback.` : "";
     await notifyClinic(
       clinic.id,
       "DAILY_REPORT",
       `Daily report — ${now.toFormat("LLL d")}`,
-      `${s.showed} came, ${s.noShow} no-show${s.unmarked ? `, ${s.unmarked} not marked` : ""}. AI booked ${s.newBookingsByAi}, handled ${s.callsHandled} calls, ${s.newLeads} new inquiries.`,
+      `${s.showed} came, ${s.noShow} no-show${s.unmarked ? `, ${s.unmarked} not marked` : ""}. AI booked ${s.newBookingsByAi}, handled ${s.callsHandled} calls, ${s.newLeads} new inquiries.${pmsNote}`,
       `/reports?date=${today}`,
     );
   }
@@ -348,10 +350,14 @@ export function startJobs() {
     void once("dispatch", dispatchOutbound);
     void once("dailyReports", dailyReports);
     void once("taskDigest", taskDigest);
+    void once("nexWebhookRetry", retryPendingNexhealthWebhooks);
   });
   cron.schedule("*/5 * * * *", () => void once("autoNoShow", autoNoShow));
   cron.schedule("17 3 * * *", () => void once("purge", purgeOldData));
-  cron.schedule("*/5 * * * *", () => void once("pmsSync", syncAllPms));
+  cron.schedule("*/5 * * * *", () => {
+    void once("pmsSync", syncAllPms);
+    void once("nexMaintenance", runNexhealthMaintenance);
+  });
   cron.schedule("7 * * * *", () => void once("billing", billingJob));
   cron.schedule("23 * * * *", () => void once("recall", recallJob));
   console.log("[jobs] scheduled");
