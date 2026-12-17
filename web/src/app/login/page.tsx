@@ -57,18 +57,41 @@ function LoginForm() {
   return (
     <div className="login-wrap">
       <form className="card login" onSubmit={submit}>
-        <h1>Dental AI Receptionist</h1>
-        <p className="muted" style={{ marginTop: 0 }}>Sign in to your clinic dashboard</p>
+        <div className="row" style={{ gap: 12, marginBottom: 18 }}>
+          <div
+            style={{
+              width: 42,
+              height: 42,
+              borderRadius: 12,
+              background: "linear-gradient(135deg, #14b8a6 0%, #0d7a6f 100%)",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              color: "#fff",
+              boxShadow: "0 6px 16px rgba(13, 122, 111, 0.25)",
+              flexShrink: 0,
+            }}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+            </svg>
+          </div>
+          <div>
+            <h1 style={{ fontSize: 21, margin: 0 }}>Dental AI Receptionist</h1>
+            <p className="muted small" style={{ margin: "2px 0 0" }}>US Practice Front-Desk &amp; Voice OS</p>
+          </div>
+        </div>
+
         {error && <div className="alert">{error}</div>}
         {!mfaToken ? (
           <>
             <div className="field">
-              <label>Email</label>
-              <input type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required />
+              <label>Work email</label>
+              <input type="email" autoComplete="username" placeholder="you@clinic.com" value={email} onChange={(e) => setEmail(e.target.value)} required />
             </div>
             <div className="field">
               <label>Password</label>
-              <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+              <input type="password" autoComplete="current-password" placeholder="Enter your password" value={password} onChange={(e) => setPassword(e.target.value)} required />
             </div>
           </>
         ) : (
@@ -77,16 +100,20 @@ function LoginForm() {
             <input inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={code} onChange={(e) => setCode(e.target.value)} autoFocus required />
           </div>
         )}
-        <button className="primary" style={{ width: "100%", justifyContent: "center" }} disabled={busy}>
-          {busy ? "Please wait…" : mfaToken ? "Verify" : "Sign in"}
+        <button className="primary" style={{ width: "100%", justifyContent: "center", padding: "10px 14px" }} disabled={busy}>
+          {busy ? "Signing in…" : mfaToken ? "Verify code" : "Sign in"}
         </button>
+
         {!mfaToken ? (
-          <div style={{ display: "grid", gap: 8, marginTop: 10, paddingTop: 12, borderTop: "1px solid #e2e8f0" }}>
-            <div className="small muted" style={{ fontWeight: 600 }}>Quick Demo Login (Testing)</div>
+          <div style={{ display: "grid", gap: 8, marginTop: 16, paddingTop: 14, borderTop: "1px solid var(--line)" }}>
+            <div className="small muted" style={{ fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, fontSize: 11 }}>
+              Quick Demo Access
+            </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
               <button
                 type="button"
                 className="btn btn-secondary"
+                style={{ justifyContent: "center" }}
                 disabled={busy}
                 onClick={() => demoLogin("owner@demo-dental.com", "ChangeMe-Owner-2026")}
               >
@@ -95,6 +122,7 @@ function LoginForm() {
               <button
                 type="button"
                 className="btn btn-secondary"
+                style={{ justifyContent: "center" }}
                 disabled={busy}
                 onClick={() => demoLogin("admin@deificdigital.com", "ChangeMe-Admin-2026")}
               >
@@ -103,9 +131,13 @@ function LoginForm() {
             </div>
           </div>
         ) : null}
-        <p className="small muted" style={{ marginBottom: 0 }}>
-          This system contains protected health information. Access is logged.
-        </p>
+
+        <div className="row" style={{ gap: 6, marginTop: 16, paddingTop: 12, borderTop: "1px solid var(--line-soft)", color: "var(--muted)", fontSize: 11.5 }}>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" />
+          </svg>
+          <span>Contains protected health information. Access is audit-logged.</span>
+        </div>
       </form>
     </div>
   );
