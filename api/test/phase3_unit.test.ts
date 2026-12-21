@@ -1,7 +1,7 @@
 import "./_env";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { normalizeDob, sameName } from "../src/lib/identity";
+import { normalizeDob, sameName, selectInboundCallerHint } from "../src/lib/identity";
 import { normalizeE164, normalizeUsPhone } from "../src/lib/phone";
 
 test("N-1: normalizeDob accepts common US/ISO/ordinal formats and rejects implausible dates", () => {
@@ -36,8 +36,64 @@ test("N-3: sameName preserves Unicode letters and ignores punctuation/accents", 
 });
 
 import { clampCallingWindow } from "../src/lib/time";
+import { resolveInboundCallerHint } from "../src/services/scheduling";
 
 test("C-1: clampCallingWindow restricts clinic calling hours to 08:00-21:00 legal envelope", () => {
   assert.deepEqual(clampCallingWindow("06:00", "23:00"), { start: "08:00", end: "21:00" });
   assert.deepEqual(clampCallingWindow("09:00", "18:00"), { start: "09:00", end: "18:00" });
+});
+
+test("selectInboundCallerHint resolves returning caller from patients, leads, and multi-person phones", () => {
+  assert.equal(selectInboundCallerHint({ patients: [], leads: [], priorCalls: [] }), null);
+  assert.equal(selectInboundCallerHint({
+    patients: [{ id: "p0", firstName: "Unknown" }],
+    leads: [{ name: "Caller" }],
+    priorCalls: [],
+  }), null);
+
+  // Single patient + matching lead shares same first name -> unambiguous
+  assert.deepEqual(
+    selectInboundCallerHint({
+      patients: [{ id: "p1", firstName: "Sarah" }],
+      leads: [{ name: "Sarah Miller", patientId: "p1" }],
+      priorCalls: [{ patientId: "p1" }],
+    }),
+    { firstName: "Sarah", multipleOnPhone: false },
+  );
+
+  // Inquiry-only caller (lead name without patient name)
+  assert.deepEqual(
+    selectInboundCallerHint({
+      patients: [{ id: "p2", firstName: null }],
+      leads: [{ name: "  Rahul Sharma ", patientId: "p2" }],
+      priorCalls: [],
+    }),
+    { firstName: "Rahul", multipleOnPhone: false },
+  );
+
+  // Family phone: prefers most recent prior call's patient and flags multipleOnPhone
+  assert.deepEqual(
+    selectInboundCallerHint({
+      patients: [{ id: "p1", firstName: "Sarah" }, { id: "p2", firstName: "Emma" }],
+      leads: [],
+      priorCalls: [{ patientId: "p2" }],
+    }),
+    { firstName: "Emma", multipleOnPhone: true, possibleNames: ["Sarah", "Emma"] },
+  );
+});
+
+test("resolveInboundCallerHint handles invalid numbers, US numbers, and international E.164", async () => {
+  assert.equal(await resolveInboundCallerHint("c1", "not-a-phone"), null);
+
+  let queries = 0;
+  const fakeQ: any = {
+    query: {
+      patients: { findMany: async () => { queries++; return []; } },
+      leads: { findMany: async () => { queries++; return [{ name: "Priya Verma", patientId: null }]; } },
+      calls: { findMany: async () => { queries++; return []; } },
+    },
+  };
+  const intl = await resolveInboundCallerHint("c1", "+44 7911 123456", "call-1", fakeQ);
+  assert.equal(queries, 3);
+  assert.deepEqual(intl, { firstName: "Priya", multipleOnPhone: false });
 });

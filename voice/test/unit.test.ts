@@ -190,3 +190,57 @@ test("X-1: enforceVoiceProductionSecurity throws when https publicUrl lacks Pliv
     config.plivo.authToken = prevToken;
   }
 });
+
+test("booking-only Name/DOB rule and returning-caller greeting (Option B)", async () => {
+  const { buildPrompt, openingLine } = await import("../src/prompts");
+  const { TOOLS } = await import("../src/tools");
+  const baseClinic = { name: "Smile Studio", businessHours: {}, nowLocal: "Monday", todayISO: "2026-12-07" };
+
+  // New caller: must not ask name/DOB before checking slots; generic greeting
+  const fresh: any = { callId: "c-new", purpose: "RECEPTION", patient: null, callerHint: null, services: [], providers: [], clinic: { ...baseClinic } };
+  const promptNew = buildPrompt(fresh);
+  assert.match(promptNew, /NEVER ask for their name or date of birth first/i);
+  assert.match(promptNew, /ONLY when booking the chosen slot/i);
+  assert.doesNotMatch(promptNew, /before checking or offering slots\. For new bookings/i);
+  assert.match(TOOLS.verify_caller.function.description, /never call this for new bookings or slot availability/i);
+  assert.match(openingLine(fresh), /^Hi, thanks for calling Smile Studio!/);
+
+  // Returning single caller: openingLine greets by first name immediately; prompt keeps using name
+  const returning: any = {
+    callId: "c-ret", purpose: "RECEPTION", patient: null,
+    callerHint: { firstName: "Sarah", multipleOnPhone: false },
+    services: [], providers: [], clinic: { ...baseClinic },
+  };
+  const openRet = openingLine(returning);
+  assert.match(openRet, /^Hi Sarah, thanks for calling Smile Studio!/);
+  assert.match(openRet, /record/i);
+  assert.match(openRet, /AI assistant/i);
+  const promptRet = buildPrompt(returning);
+  assert.match(promptRet, /Returning caller: Sarah/);
+  assert.match(promptRet, /do NOT ask for their first name again/);
+
+  // Custom clinic greeting also gets personalized with disclosure intact
+  returning.clinic.greeting = "Thank you for calling Smile Studio. How can I help you today?";
+  const openCustom = openingLine(returning);
+  assert.match(openCustom, /^Hi Sarah! Thank you for calling Smile Studio\./);
+  assert.match(openCustom, /This call is from Smile Studio/);
+
+  // Shared family phone: openingLine stays neutral; prompt instructs confirming who is calling
+  const family: any = {
+    callId: "c-fam", purpose: "RECEPTION", patient: null,
+    callerHint: { firstName: "Sarah", multipleOnPhone: true, possibleNames: ["Sarah", "Emma"] },
+    services: [], providers: [], clinic: { ...baseClinic },
+  };
+  assert.match(openingLine(family), /^Hi, thanks for calling Smile Studio!/);
+  const promptFam = buildPrompt(family);
+  assert.match(promptFam, /Sarah, Emma/);
+  assert.match(promptFam, /Am I speaking with Sarah\?/);
+
+  // Outbound calls never leak name in openingLine even if callerHint is present
+  const outRecall: any = {
+    callId: "c-out", purpose: "RECALL", patient: { firstName: "Sarah" },
+    callerHint: { firstName: "Sarah", multipleOnPhone: false },
+    services: [], providers: [], clinic: { ...baseClinic },
+  };
+  assert.doesNotMatch(openingLine(outRecall), /Sarah/);
+});

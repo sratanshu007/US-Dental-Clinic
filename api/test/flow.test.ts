@@ -114,6 +114,7 @@ test("inbound AI call: availability -> book -> double-book blocked", async () =>
 test("identity check before sharing appointment details", async () => {
   const start = await internal("/calls/start", { direction: "INBOUND", from: CALLER, to: CLINIC_NUMBER });
   assert.equal(start.json.patient, null, "inbound patient is always null until verified");
+  assert.deepEqual(start.json.callerHint, { firstName: "Sarah", multipleOnPhone: false });
   // Not verified yet: nothing is shared
   const early = await internal("/tools/find_my_appointments", { callId: start.json.callId, args: {} });
   assert.equal(early.json.appointments.length, 0);
@@ -157,6 +158,7 @@ test("identity check before sharing appointment details", async () => {
 
   // P0-3: Locks after 5 wrong answers ACROSS calls (not reset by hanging up)
   const s3 = await internal("/calls/start", { direction: "INBOUND", from: CALLER, to: CLINIC_NUMBER });
+  assert.equal(s3.json.callerHint?.multipleOnPhone, true);
   for (let i = 0; i < 2; i++) await internal("/tools/verify_caller", { callId: s3.json.callId, args: { firstName: "Sarah", dateOfBirth: `1970-02-0${i + 1}` } });
   const s4 = await internal("/calls/start", { direction: "INBOUND", from: CALLER, to: CLINIC_NUMBER });
   const lockTrigger = await internal("/tools/verify_caller", { callId: s4.json.callId, args: { firstName: "Sarah", dateOfBirth: "1970-02-03" } });

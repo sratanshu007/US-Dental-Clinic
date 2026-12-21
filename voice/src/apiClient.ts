@@ -9,6 +9,12 @@ async function post(path: string, body: unknown, timeoutMs = 10_000): Promise<Re
   });
 }
 
+export interface CallerHint {
+  firstName: string;
+  multipleOnPhone: boolean;
+  possibleNames?: string[];
+}
+
 export interface Session {
   callId: string;
   purpose: "RECEPTION" | "NO_SHOW_REBOOK" | "FEEDBACK" | "RECALL";
@@ -17,6 +23,7 @@ export interface Session {
   providers: Array<Record<string, any>>;
   openSlots?: Array<{ startAt: string; when: string; provider: string | null }>;
   patient: Record<string, any> | null;
+  callerHint?: CallerHint | null;
   missedAppointment?: Record<string, any> | null;
   features?: Record<string, boolean>;
 }

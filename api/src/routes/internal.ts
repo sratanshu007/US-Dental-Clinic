@@ -23,7 +23,7 @@ import { sendSms } from "../services/sms";
 import { retryOrFail, transitionTask } from "../services/tasks";
 import { billingAllowsService, features } from "../services/plans";
 import {
-  bookAppointment, findNextSlots, findPatientForPhone, getAvailability, getClinic, setAppointmentStatus, upsertPatient,
+  bookAppointment, findNextSlots, findPatientForPhone, getAvailability, getClinic, resolveInboundCallerHint, setAppointmentStatus, upsertPatient,
 } from "../services/scheduling";
 import { getNexAvailableSlots, isLiveNexhealthClinic, NexhealthError, type NexSlot } from "../services/nexhealth";
 
@@ -151,7 +151,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
   const todayISO = now.toISODate()!;
   const tomorrowISO = now.plus({ days: 1 }).toISODate()!;
   const liveNex = isLiveNexhealthClinic(clinic);
-  const [services, providers, todaySlots, fallbackSlots] = await Promise.all([
+  const [services, providers, todaySlots, fallbackSlots, callerHint] = await Promise.all([
     db.query.services.findMany({
       where: and(eq(schema.services.clinicId, clinicId), eq(schema.services.active, true)),
     }),
@@ -161,6 +161,9 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     // Cost control: for live NexHealth clinics, defer GET /available_slots until caller actually expresses booking intent
     liveNex ? Promise.resolve([]) : getAvailability({ clinicId: clinic.id, date: todayISO }).catch(() => []),
     liveNex ? Promise.resolve([]) : findNextSlots({ clinicId: clinic.id, limit: 6 }).catch(() => []),
+    b.direction === "INBOUND"
+      ? resolveInboundCallerHint(clinic.id, b.from, call.id).catch(() => null)
+      : Promise.resolve(null),
   ]);
   // Prioritize today's live dashboard/open slots first; only include future days if today has fewer than 6 openings
   const seenStart = new Set(todaySlots.slice(0, 6).map((s) => s.startAt));
@@ -200,7 +203,8 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
     services: services.map((s) => ({ id: s.id, name: s.name, durationMin: s.durationMin, description: s.description })),
     providers: providers.map((p) => ({ id: p.id, name: p.name, title: p.title })),
     openSlots: openSlots.map((s) => ({ startAt: s.startAt, when: labelSlot(s.startAt, s.label), provider: s.providerName })),
-    // Inbound: caller ID can be spoofed, so patient is always null until verify_caller succeeds.
+    // Inbound: caller ID can be spoofed, so patient stays null until verify_caller succeeds;
+    // callerHint only shares a first-name greeting hint for repeat callers/inquiries without exposing appointment data.
     // Outbound: we dialed a number on file; the agent confirms it is talking to this person first.
     patient: b.direction === "OUTBOUND" && patient
       ? {
@@ -208,6 +212,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
         monthsSinceVisit: purpose === "RECALL" && patient.lastVisitAt ? Math.max(1, Math.round((Date.now() - patient.lastVisitAt.getTime()) / (30.4 * 86400_000))) : undefined,
       }
       : null,
+    callerHint,
     missedAppointment,
     features: f,
   });
@@ -673,7 +678,14 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       const a = z.object({ name: z.string().optional(), interest: z.string().min(2).max(300), callbackPhone: z.string().optional() }).parse(args);
       const leadPhone = normalizeUsPhone(a.callbackPhone) ?? phone;
       if (!leadPhone) return res.json({ ok: false, error: "Ask for a callback number first." });
-      const patient = await upsertPatient(clinic.id, leadPhone, { firstName: a.name?.split(" ")[0], lastName: a.name?.split(" ").slice(1).join(" ") || undefined });
+      const nameParts = a.name?.trim().split(/\s+/).filter(Boolean) ?? [];
+      const patient = await upsertPatient(clinic.id, leadPhone, {
+        firstName: nameParts[0] || undefined,
+        lastName: nameParts.slice(1).join(" ") || undefined,
+      });
+      if (!call.patientId && leadPhone === phone) {
+        await db.update(schema.calls).set({ patientId: patient.id }).where(eq(schema.calls.id, call.id));
+      }
       const existing = await openLeadForPhone(clinic.id, leadPhone);
       let leadId: string;
       if (existing) {

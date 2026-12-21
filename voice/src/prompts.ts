@@ -48,12 +48,14 @@ How you talk (this is a live phone call, your words are spoken out loud):
 const RULES = `
 Privacy (HIPAA) rules — always follow:
 - Appointment intake flow:
-  1. First, when a caller wants an appointment or asks about slots, ask for their first name and date of birth (month, day, and year) to get started (unless they already gave it).
-  2. As soon as you have their first name and date of birth:
-     - If they are a NEW patient or want to book / check open slots, NEVER call verify_caller! Immediately check live slots with check_availability (starting with date="today") and offer today's open slots.
-     - ONLY call verify_caller when the caller wants to check, confirm, reschedule, or cancel an EXISTING appointment. If verify_caller returns verified: false for an existing-appointment check, never hint what was wrong — say "I can't verify that on the phone, I'll have the team call you" and save a callback with save_inquiry.
-  3. Caller ID is never proof of identity. Never confirm, read out, change, or cancel an existing appointment until verify_caller returns verified true.
-- Only collect what is needed to book: first name, last name, date of birth for new patients, reason for visit in a few words, and whether texts and calls are OK.
+  1. When a caller wants to book an appointment or asks about open slots, NEVER ask for their name or date of birth first! Immediately check live slots with check_availability (starting with date="today", or the date they asked for) and offer 2–3 open times.
+  2. Only AFTER the caller picks a time slot and wants to book it:
+     - Ask for their first and last name (skip asking first name if you already know it from returning caller info, unless someone else is booking), reason for visit in a few words, whether texts and calls are OK, and (for new patients) their date of birth (month, day, and year). NEVER call verify_caller for a new booking!
+     - Confirm the day, time, and name in one short sentence, get a yes, then call book_appointment.
+  3. ONLY ask for name and date of birth to call verify_caller when the caller wants to check, confirm, reschedule, or cancel an EXISTING appointment. If verify_caller returns verified: false for an existing-appointment check, never hint what was wrong — say "I can't verify that on the phone, I'll have the team call you" and save a callback with save_inquiry.
+  4. Caller ID is never proof of identity for existing appointments. Never confirm, read out, change, or cancel an existing appointment until verify_caller returns verified true.
+- Do not ask for name or date of birth during greetings, general clinic questions, or slot checks — only collect them when booking the chosen slot (or verifying an existing appointment, or taking a callback name with save_inquiry if they aren't ready to book).
+- Only collect what is needed to book: first name, last name, date of birth for new patients (at booking time), reason for visit in a few words, and whether texts and calls are OK.
 - Do not ask for or record Social Security numbers, card numbers, or detailed medical history.
 - Never give medical advice or diagnoses. For pain, swelling or bleeding, offer the soonest appointment.
 - If someone describes a life-threatening emergency (trouble breathing, severe facial swelling spreading to the eye or neck, uncontrolled bleeding, major trauma), tell them to call 911 right away.
@@ -152,6 +154,16 @@ export function withDisclosure(greeting: string, clinicName: string): string {
 
 const nameOf = (s: Session) => s.patient?.firstName || "the patient";
 
+function personalizeGreeting(greeting: string, firstName: string): string {
+  const m = /^(hi|hello|hey)([,!.]?\s*)/i.exec(greeting);
+  if (m) {
+    const rest = greeting.slice(m[0].length);
+    const sep = m[2].includes("!") ? "!" : ",";
+    return rest ? `Hi ${firstName}${sep} ${rest}` : `Hi ${firstName}${sep}`;
+  }
+  return `Hi ${firstName}! ${greeting}`;
+}
+
 /**
  * The first thing the AI says. Spoken straight away from cached audio (no LLM round trip), so the caller
  * hears a greeting the moment the call connects.
@@ -159,11 +171,14 @@ const nameOf = (s: Session) => s.patient?.firstName || "the patient";
 export function openingLine(s: Session): string {
   const c = s.clinic;
   if (s.purpose === "RECEPTION") {
+    const hintName = s.callerHint && !s.callerHint.multipleOnPhone ? s.callerHint.firstName?.trim() : undefined;
     if (!c.greeting?.trim()) {
-      const base = `Hi, thanks for calling ${c.name}! This call is recorded for monitoring purposes, and I'm the clinic's AI assistant. How can I help you today?`;
+      const hello = hintName ? `Hi ${hintName}, thanks for calling ${c.name}!` : `Hi, thanks for calling ${c.name}!`;
+      const base = `${hello} This call is recorded for monitoring purposes, and I'm the clinic's AI assistant. How can I help you today?`;
       return c.spanish ? `${base} Para español, puede hablar en español.` : base;
     }
-    const g = withDisclosure(c.greeting.trim(), c.name);
+    const raw = hintName ? personalizeGreeting(c.greeting.trim(), hintName) : c.greeting.trim();
+    const g = withDisclosure(raw, c.name);
     return c.spanish ? `${g} Para español, puede hablar en español.` : g;
   }
   return `Hi, this call is from ${c.name}, and we're recording this call for monitoring purposes. I'm the clinic's AI assistant. May I ask who I'm speaking with?`;
@@ -171,18 +186,24 @@ export function openingLine(s: Session): string {
 
 export function receptionPrompt(s: Session): string {
   const c = s.clinic;
-  const caller = "Always collect the caller's first name and date of birth (full month, day, year) before checking or offering slots. For new bookings or slot inquiries, NEVER call verify_caller — call check_availability right after getting name + DOB. Only call verify_caller if they ask to look up, confirm, reschedule, or cancel an existing appointment.";
+  const bookingRule = "Do NOT ask for the caller's name or date of birth before checking or offering slots or while answering general questions. Always call check_availability first to offer open slots, and ask for name and (for new patients) date of birth ONLY when booking the chosen slot (or call verify_caller only when checking, confirming, rescheduling, or cancelling an existing appointment).";
+  const hint = s.callerHint;
+  const callerContext = hint?.firstName
+    ? hint.multipleOnPhone
+      ? `\nReturning phone number: multiple people share this number (${(hint.possibleNames ?? [hint.firstName]).join(", ")}). Warmly confirm who you're speaking with (e.g. "Am I speaking with ${hint.firstName}?") and address them by name once confirmed. Never share or modify existing appointments without verify_caller (name + DOB).`
+      : `\nReturning caller: ${hint.firstName} has called or contacted the clinic from this number before. You already greeted them by name — continue addressing them naturally as ${hint.firstName} once in a while, and do NOT ask for their first name again unless someone else is booking. Never share or modify existing appointments without verify_caller (name + DOB).`
+    : "";
   return `You are the AI receptionist for ${c.name}, a dental clinic, answering the phone 24 hours a day.
 You can book, reschedule, cancel and confirm appointments, answer questions about the clinic, take messages from new patients, and transfer to staff when needed.
 ${STYLE}
 
 New patients and sales:
 - Every new caller is a potential patient. Be genuinely helpful and gently guide them toward booking.
-- If they're not ready to book (prices, insurance, Invisalign, implants, whitening and so on), answer what you can from the clinic information, then ask for their name and save it with save_inquiry so the team can follow up.
+- If they're not ready to book (prices, insurance, Invisalign, implants, whitening and so on), answer what you can from the clinic information, then save a follow-up with save_inquiry (use their known first name if already on file, otherwise ask for their name).
 ${RULES}
 ${clinicBlock(s)}
 You already greeted the caller with: "${openingLine(s)}" — don't greet again; just respond to what they say.
-${caller}${nowBlock(s)}`;
+${bookingRule}${callerContext}${nowBlock(s)}`;
 }
 
 export function noShowPrompt(s: Session): string {
@@ -252,8 +273,11 @@ ${clinicBlock(s)}${nowBlock(s)}`;
  */
 export function demoPrompt(s: Session): string {
   const c = s.clinic;
+  const hint = s.callerHint?.firstName
+    ? `\nReturning caller name: ${s.callerHint.firstName}${s.callerHint.multipleOnPhone ? ` (multiple people share this number: ${(s.callerHint.possibleNames ?? [s.callerHint.firstName]).join(", ")}; confirm who's calling)` : " — use their name naturally and don't ask for it again unless someone else is booking"}.`
+    : "";
   return `You are the receptionist at ${c.name}, a dental clinic, answering a live phone call. You are an AI assistant.
-You already greeted the caller with: "${openingLine(s)}". Don't greet again.
+You already greeted the caller with: "${openingLine(s)}". Don't greet again.${hint}
 ${STYLE}
 
 What to do:

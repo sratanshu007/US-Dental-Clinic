@@ -1,10 +1,11 @@
-import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, ne, sql } from "drizzle-orm";
 import { DateTime } from "luxon";
 import { db, schema } from "../db";
 import type { Appointment, Clinic, Patient } from "../db/schema";
 import { encrypt } from "../lib/crypto";
 import { badRequest, HttpError, notFound } from "../lib/http";
-import { dobHash, hashesEqual, normalizeDob, sameName } from "../lib/identity";
+import { dobHash, hashesEqual, type InboundCallerHint, normalizeDob, sameName, selectInboundCallerHint } from "../lib/identity";
+import { normalizeE164, normalizeUsPhone } from "../lib/phone";
 import { nextCallingTime, openWindows, speakable } from "../lib/time";
 import { notifyClinic } from "./notify";
 import { sendSms } from "./sms";
@@ -391,6 +392,45 @@ export async function findPatientForPhone(
   if (matches.length === 1) return { kind: "match", patient: matches[0] };
   if (matches.length > 1) return { kind: "ambiguous", candidates: matches };
   return { kind: "none" };
+}
+
+/**
+ * Resolve a non-sensitive greeting name hint for an inbound phone number from prior patients,
+ * CRM inquiry leads, and past calls without verifying or disclosing appointment data.
+ */
+export async function resolveInboundCallerHint(
+  clinicId: string,
+  rawFrom: string,
+  excludeCallId?: string,
+  q: Q = db,
+): Promise<InboundCallerHint | null> {
+  const phone = normalizeUsPhone(rawFrom) ?? normalizeE164(rawFrom);
+  if (!phone) return null;
+  const fromCandidates = phone === rawFrom ? [phone] : [phone, rawFrom];
+  const [patients, leads, priorCalls] = await Promise.all([
+    q.query.patients.findMany({
+      where: and(eq(schema.patients.clinicId, clinicId), eq(schema.patients.phone, phone)),
+      orderBy: [desc(schema.patients.updatedAt), desc(schema.patients.createdAt)],
+      columns: { id: true, firstName: true, updatedAt: true, createdAt: true },
+    }),
+    q.query.leads.findMany({
+      where: and(eq(schema.leads.clinicId, clinicId), eq(schema.leads.phone, phone)),
+      orderBy: [desc(schema.leads.lastActivityAt), desc(schema.leads.createdAt)],
+      limit: 5,
+      columns: { name: true, patientId: true, lastActivityAt: true, createdAt: true },
+    }),
+    q.query.calls.findMany({
+      where: and(
+        eq(schema.calls.clinicId, clinicId),
+        inArray(schema.calls.fromNumber, fromCandidates),
+        ...(excludeCallId ? [ne(schema.calls.id, excludeCallId)] : []),
+      ),
+      orderBy: desc(schema.calls.startedAt),
+      limit: 5,
+      columns: { patientId: true },
+    }),
+  ]);
+  return selectInboundCallerHint({ patients, leads, priorCalls });
 }
 
 export async function createPatient(

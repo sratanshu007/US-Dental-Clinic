@@ -19,7 +19,7 @@ export const TOOLS = {
     serviceId: str("serviceId from the services list, if known."),
     providerId: str("providerId if the caller asked for a specific dentist."),
   }),
-  book_appointment: def("book_appointment", "Book an appointment after the caller clearly confirmed the day and time.", {
+  book_appointment: def("book_appointment", "Book an appointment after checking availability and the caller clearly confirmed the day, time, and details. Only collect firstName, consent, and (for new patients) dateOfBirth when booking.", {
     startAt: str("Exact startAt value returned by check_availability."),
     firstName: str(), lastName: str(), serviceId: str(), providerId: str(),
     reason: str("Reason for visit in a few words, e.g. 'cleaning', 'tooth pain'."),
@@ -30,7 +30,7 @@ export const TOOLS = {
     callbackPhone: str("Only if caller ID is unavailable: their 10 digit phone number."),
   }, ["startAt", "firstName"]),
   verify_caller: def("verify_caller",
-    "Identity check. Required before you share, confirm, change or cancel any existing appointment. Always collect both the first name and date of birth (YYYY-MM-DD) up front.",
+    "Identity check. ONLY required when the caller wants to look up, confirm, change, or cancel an existing appointment — never call this for new bookings or slot availability. Collect first name and date of birth (YYYY-MM-DD) only when verifying an existing appointment.",
     { firstName: str(), lastName: str(), dateOfBirth: str("YYYY-MM-DD") }, ["firstName", "dateOfBirth"]),
   find_my_appointments: def("find_my_appointments", "List the verified caller's upcoming appointments and their most recent past visit (lastVisit, including doctor/providerId for follow-ups). Only works after verify_caller returned verified true."),
   save_date_of_birth: def("save_date_of_birth", "After verify_caller returned askDobForRecords true, ask for their date of birth and save it here.",

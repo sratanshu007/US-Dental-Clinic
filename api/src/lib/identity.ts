@@ -62,3 +62,65 @@ export function sameName(a: string | null | undefined, b: string | null | undefi
 
 export const MAX_VERIFY_ATTEMPTS = 5;
 export const VERIFY_LOCK_MINUTES = 30;
+
+export interface InboundCallerHint {
+  firstName: string;
+  multipleOnPhone: boolean;
+  possibleNames?: string[];
+}
+
+function cleanFirstName(raw: string | null | undefined): string | null {
+  const s = (raw ?? "").trim().replace(/\s+/g, " ");
+  if (!s) return null;
+  const first = s.split(" ")[0].replace(/^[,.;:!?'"-]+|[,.;:!?'"-]+$/g, "");
+  if (!first || first.length > 60) return null;
+  if (/^(unknown|caller|patient|none|n\/a|na)$/i.test(first)) return null;
+  return first;
+}
+
+/**
+ * Pick a non-sensitive greeting name hint for a returning inbound phone number from prior
+ * patients and CRM inquiry leads, flagging when multiple people share the same phone number.
+ */
+export function selectInboundCallerHint(input: {
+  patients: Array<{ id: string; firstName: string | null; updatedAt?: Date | null; createdAt?: Date | null }>;
+  leads: Array<{ name: string | null; patientId?: string | null; lastActivityAt?: Date | null; createdAt?: Date | null }>;
+  priorCalls: Array<{ patientId: string | null }>;
+}): InboundCallerHint | null {
+  const uniqueNames: string[] = [];
+  const pushUnique = (candidate: string | null) => {
+    if (!candidate) return;
+    if (!uniqueNames.some((n) => sameName(n, candidate))) uniqueNames.push(candidate);
+  };
+
+  const namedPatients = input.patients
+    .map((p) => ({ ...p, cleanName: cleanFirstName(p.firstName) }))
+    .filter((p): p is typeof p & { cleanName: string } => !!p.cleanName);
+
+  for (const p of namedPatients) pushUnique(p.cleanName);
+
+  const namedLeads = input.leads
+    .map((l) => ({ ...l, cleanName: cleanFirstName(l.name) }))
+    .filter((l): l is typeof l & { cleanName: string } => !!l.cleanName);
+
+  for (const l of namedLeads) pushUnique(l.cleanName);
+
+  if (!uniqueNames.length) return null;
+  if (uniqueNames.length === 1) {
+    return { firstName: uniqueNames[0], multipleOnPhone: false };
+  }
+
+  let preferred: string | null = null;
+  for (const c of input.priorCalls) {
+    if (!c.patientId) continue;
+    const hit = namedPatients.find((p) => p.id === c.patientId);
+    if (hit) { preferred = hit.cleanName; break; }
+  }
+  preferred ??= namedPatients[0]?.cleanName ?? namedLeads[0]?.cleanName ?? uniqueNames[0];
+
+  return {
+    firstName: preferred,
+    multipleOnPhone: true,
+    possibleNames: uniqueNames.slice(0, 4),
+  };
+}
