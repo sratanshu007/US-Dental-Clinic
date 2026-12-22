@@ -79,6 +79,54 @@ export function Loading() {
   );
 }
 
+export function DashboardSkeleton() {
+  return (
+    <div aria-busy="true" aria-label="Loading dashboard">
+      <div className="page-head" style={{ marginBottom: 20 }}>
+        <div>
+          <div className="skel" style={{ width: 230, height: 30, marginBottom: 8 }} />
+          <div className="skel" style={{ width: 320, height: 16 }} />
+        </div>
+        <div className="row">
+          <div className="skel" style={{ width: 96, height: 36, borderRadius: 9 }} />
+          <div className="skel" style={{ width: 156, height: 36, borderRadius: 9 }} />
+        </div>
+      </div>
+      <div className="grid k4" style={{ marginBottom: 18 }}>
+        {[0, 1, 2, 3].map((i) => (
+          <div key={i} className="card stat">
+            <div className="row" style={{ justifyContent: "space-between" }}>
+              <div className="skel" style={{ width: 110, height: 13 }} />
+              <div className="skel" style={{ width: 34, height: 34, borderRadius: 10 }} />
+            </div>
+            <div className="skel" style={{ width: 64, height: 32, marginTop: 12 }} />
+            <div className="skel" style={{ width: "75%", height: 13, marginTop: 10 }} />
+          </div>
+        ))}
+      </div>
+      <div className="dash-bento">
+        <div className="card" style={{ minHeight: 340 }}>
+          <div className="skel" style={{ width: 190, height: 20, marginBottom: 18 }} />
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="skel" style={{ width: "100%", height: 46, marginBottom: 10, borderRadius: 10 }} />
+          ))}
+        </div>
+        <div className="grid" style={{ gap: 16 }}>
+          <div className="card" style={{ minHeight: 240 }}>
+            <div className="skel" style={{ width: 180, height: 20, marginBottom: 16 }} />
+            <div className="skel" style={{ width: "100%", height: 150, borderRadius: 10 }} />
+          </div>
+          <div className="card" style={{ minHeight: 190 }}>
+            <div className="skel" style={{ width: 140, height: 20, marginBottom: 14 }} />
+            <div className="skel" style={{ width: "100%", height: 42, marginBottom: 8, borderRadius: 10 }} />
+            <div className="skel" style={{ width: "100%", height: 42, borderRadius: 10 }} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function ErrorBox({ error }: { error: string | null }) {
   return error ? <div className="alert">{error}</div> : null;
 }

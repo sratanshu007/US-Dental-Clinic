@@ -42,19 +42,35 @@ function NavIcon({ href }: { href: string }) {
   }
 }
 
-const NAV: { href: string; label: string; badge?: boolean; crm?: boolean }[] = [
-  { href: "/dashboard", label: "Dashboard" },
-  { href: "/setup", label: "Setup" },
-  { href: "/appointments", label: "Appointments" },
-  { href: "/slots", label: "Slots" },
-  { href: "/messages", label: "Messages" },
-  { href: "/patients", label: "Patients" },
-  { href: "/crm", label: "CRM", crm: true },
-  { href: "/calls", label: "Calls" },
-  { href: "/feedback", label: "Feedback" },
-  { href: "/reports", label: "Daily report" },
-  { href: "/notifications", label: "Notifications", badge: true },
-  { href: "/settings", label: "Settings" },
+type NavItem = { href: string; label: string; badge?: boolean; crm?: boolean };
+const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
+  {
+    title: "Front desk",
+    items: [
+      { href: "/dashboard", label: "Dashboard" },
+      { href: "/appointments", label: "Appointments" },
+      { href: "/slots", label: "Slots" },
+      { href: "/calls", label: "Calls" },
+      { href: "/messages", label: "Messages" },
+    ],
+  },
+  {
+    title: "Patients & CRM",
+    items: [
+      { href: "/patients", label: "Patients" },
+      { href: "/crm", label: "CRM", crm: true },
+      { href: "/feedback", label: "Feedback" },
+    ],
+  },
+  {
+    title: "Clinic",
+    items: [
+      { href: "/reports", label: "Daily report" },
+      { href: "/notifications", label: "Notifications", badge: true },
+      { href: "/setup", label: "Setup" },
+      { href: "/settings", label: "Settings" },
+    ],
+  },
 ];
 
 export default function Shell({ children }: { children: React.ReactNode }) {
@@ -64,7 +80,19 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   const [clinicName, setClinicName] = useState("");
   const [unread, setUnread] = useState(0);
   const [crmBadge, setCrmBadge] = useState(0);
+  const [navOpen, setNavOpen] = useState(false);
   const [plan, setPlan] = useState<{ name: string; billingStatus: string; features: Record<string, boolean> } | null>(null);
+
+  useEffect(() => {
+    setNavOpen(false);
+  }, [path]);
+
+  useEffect(() => {
+    if (!navOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setNavOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [navOpen]);
 
   useEffect(() => {
     const u = session.user;
@@ -126,17 +154,37 @@ export default function Shell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <div className="brand-mark" aria-hidden>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
-            </svg>
+      <header className="mobile-bar">
+        <button type="button" className="menu-btn" aria-label="Open navigation menu" onClick={() => setNavOpen(true)}>
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round">
+            <line x1="3" y1="6" x2="21" y2="6" /><line x1="3" y1="12" x2="21" y2="12" /><line x1="3" y1="18" x2="21" y2="18" />
+          </svg>
+        </button>
+        <div className="mobile-bar-title">
+          <strong>Dental AI</strong>
+          <span>{inClinic ? clinicName || "Clinic dashboard" : "Deific admin"}</span>
+        </div>
+        {inClinic && unread > 0 && (
+          <Link href="/notifications" className="dot" aria-label={`${unread} unread notifications`}>{unread}</Link>
+        )}
+      </header>
+
+      {navOpen && <div className="drawer-back mobile-only" onClick={() => setNavOpen(false)} />}
+
+      <aside className={`sidebar${navOpen ? " open" : ""}`}>
+        <div className="brand" style={{ justifyContent: "space-between" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <div className="brand-mark" aria-hidden>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+              </svg>
+            </div>
+            <div>
+              Dental AI
+              <span>{inClinic ? clinicName || "Loading clinic…" : "Deific admin"}</span>
+            </div>
           </div>
-          <div>
-            Dental AI
-            <span>{inClinic ? clinicName || "Loading clinic…" : "Deific admin"}</span>
-          </div>
+          <button type="button" className="menu-close mobile-only" aria-label="Close navigation menu" onClick={() => setNavOpen(false)}>✕</button>
         </div>
 
         {inClinic && plan && (
@@ -162,25 +210,30 @@ export default function Shell({ children }: { children: React.ReactNode }) {
         )}
 
         {inClinic &&
-          NAV.map((n) => {
-            const locked = n.crm && plan?.features.crm === false;
-            return (
-              <Link
-                key={n.href}
-                href={locked ? "/settings?tab=plan" : n.href}
-                className={path.startsWith(n.href) ? "active" : ""}
-                title={locked ? "Included in Growth and Pro" : undefined}
-              >
-                <span className="nav-l">
-                  <NavIcon href={n.href} />
-                  {n.label}
-                  {locked && " 🔒"}
-                </span>
-                {n.badge && unread > 0 && <span className="dot">{unread}</span>}
-                {n.crm && !locked && crmBadge > 0 && <span className="dot">{crmBadge}</span>}
-              </Link>
-            );
-          })}
+          NAV_GROUPS.map((g) => (
+            <div key={g.title} className="nav-section">
+              <div className="nav-group">{g.title}</div>
+              {g.items.map((n) => {
+                const locked = n.crm && plan?.features.crm === false;
+                return (
+                  <Link
+                    key={n.href}
+                    href={locked ? "/settings?tab=plan" : n.href}
+                    className={path.startsWith(n.href) ? "active" : ""}
+                    title={locked ? "Included in Growth and Pro" : undefined}
+                  >
+                    <span className="nav-l">
+                      <NavIcon href={n.href} />
+                      {n.label}
+                      {locked && " 🔒"}
+                    </span>
+                    {n.badge && unread > 0 && <span className="dot">{unread}</span>}
+                    {n.crm && !locked && crmBadge > 0 && <span className="dot">{crmBadge}</span>}
+                  </Link>
+                );
+              })}
+            </div>
+          ))}
 
         <div className="spacer" />
         <div className="who">

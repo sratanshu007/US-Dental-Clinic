@@ -41,12 +41,27 @@ const patientView = (p: typeof schema.patients.$inferSelect) => ({
 
 // ---------------- Dashboard ----------------
 
+const callSummaryView = (c: any) => ({
+  id: c.id,
+  direction: c.direction,
+  purpose: c.purpose,
+  fromNumber: c.fromNumber,
+  toNumber: c.toNumber,
+  startedAt: c.startedAt,
+  endedAt: c.endedAt,
+  durationSec: c.durationSec,
+  outcome: c.outcome,
+  needsReview: c.needsReview,
+  hasRecording: !!c.recordingPath,
+  patient: c.patient ? { id: c.patient.id, firstName: c.patient.firstName, lastName: c.patient.lastName } : null,
+});
+
 clinicRouter.get("/dashboard", ah(async (req, res) => {
   const clinicId = clinicScope(req);
   const clinic = await getClinic(clinicId);
   const now = new Date();
   const tzNow = DateTime.now().setZone(clinic.timezone);
-  const [today, upcoming, [{ n: openLeads }], last7, [crm], [tasks]] = await Promise.all([
+  const [today, upcoming, [{ n: openLeads }], last7, [crm], [tasks], recentCalls] = await Promise.all([
     dailySummary(clinicId, tzNow.toISODate()!, clinic),
     db.query.appointments.findMany({
       where: and(
@@ -75,9 +90,15 @@ clinicRouter.get("/dashboard", ah(async (req, res) => {
       due: sql<number>`count(*) filter (where ${schema.crmTasks.dueAt} <= ${tzNow.endOf("day").toJSDate()})::int`,
       overdue: sql<number>`count(*) filter (where ${schema.crmTasks.dueAt} < ${now})::int`,
     }).from(schema.crmTasks).where(and(eq(schema.crmTasks.clinicId, clinicId), isNull(schema.crmTasks.doneAt))),
+    db.query.calls.findMany({
+      where: eq(schema.calls.clinicId, clinicId),
+      with: { patient: true },
+      orderBy: desc(schema.calls.startedAt),
+      limit: 6,
+    }),
   ]);
   res.json({
-    clinic: { id: clinic.id, name: clinic.name, aiPhoneNumber: clinic.aiPhoneNumber, aiEnabled: clinic.aiEnabled, timezone: clinic.timezone, setupCompletedAt: clinic.setupCompletedAt }, plan: planView(clinic), today, upcoming: upcoming.map(apptView), openLeads: Number(openLeads), last7,
+    clinic: { id: clinic.id, name: clinic.name, aiPhoneNumber: clinic.aiPhoneNumber, aiEnabled: clinic.aiEnabled, timezone: clinic.timezone, setupCompletedAt: clinic.setupCompletedAt }, plan: planView(clinic), today, upcoming: upcoming.map(apptView), recentCalls: recentCalls.map(callSummaryView), openLeads: Number(openLeads), last7,
     crm: { openPipeline: crm.pipeline, tasksDue: tasks.due, tasksOverdue: tasks.overdue },
   });
 }));
@@ -341,11 +362,7 @@ clinicRouter.get("/calls", ah(async (req, res) => {
     rows = rows.filter((c) => [c.patient?.firstName, c.patient?.lastName].filter(Boolean).join(" ").toLowerCase().includes(term) ||
       (digits.length >= 3 && (c.fromNumber.includes(digits) || c.toNumber.includes(digits))));
   }
-  res.json(rows.map((c) => ({
-    id: c.id, direction: c.direction, purpose: c.purpose, fromNumber: c.fromNumber, toNumber: c.toNumber, startedAt: c.startedAt, endedAt: c.endedAt,
-    durationSec: c.durationSec, outcome: c.outcome, needsReview: c.needsReview, hasRecording: !!c.recordingPath,
-    patient: c.patient ? { id: c.patient.id, firstName: c.patient.firstName, lastName: c.patient.lastName } : null,
-  })));
+  res.json(rows.map(callSummaryView));
 }));
 
 clinicRouter.get("/calls/:id", ah(async (req, res) => {
