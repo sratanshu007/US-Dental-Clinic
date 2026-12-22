@@ -16,6 +16,7 @@ export interface BookingPrefill {
   providerId?: string | null;
   waitlistId?: string;
   preferredDate?: string | null;
+  preferredTime?: string | null; // "HH:mm" in clinic local time
 }
 
 interface Props {
@@ -64,8 +65,24 @@ export default function BookingModal({ tz, services, providers, initialDate, pre
     const q = new URLSearchParams({ date });
     if (serviceId) q.set("serviceId", serviceId);
     if (providerId) q.set("providerId", providerId);
-    api<any[]>(`/api/availability?${q}`).then(setSlots).catch((e) => setError(e.message));
-  }, [date, serviceId, providerId]);
+    api<any[]>(`/api/availability?${q}`)
+      .then((rows) => {
+        setSlots(rows);
+        if (prefill?.preferredTime && date === startDay) {
+          const match = rows.find((s) => {
+            const hhmm = new Date(s.startAt).toLocaleTimeString("en-GB", {
+              hour: "2-digit",
+              minute: "2-digit",
+              hourCycle: "h23",
+              timeZone: tz,
+            });
+            return hhmm === prefill.preferredTime;
+          });
+          if (match) setSlot(match.startAt);
+        }
+      })
+      .catch((e) => setError(e.message));
+  }, [date, serviceId, providerId, tz, startDay, prefill?.preferredTime]);
 
   // Live debounced patient lookup for existing clinic patients
   useEffect(() => {

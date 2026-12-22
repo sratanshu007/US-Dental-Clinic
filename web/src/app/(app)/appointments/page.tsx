@@ -8,17 +8,54 @@ import BookingModal, { type BookingPrefill } from "@/components/BookingModal";
 import FilterBar, { useFilters } from "@/components/FilterBar";
 import { Avatar, Badge, ErrorBox, Loading, Modal, useApi } from "@/components/ui";
 
+const DAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
+
 function minutesBetween(startAt: string, endAt: string): number {
   return Math.max(15, Math.round((new Date(endAt).getTime() - new Date(startAt).getTime()) / 60_000));
+}
+
+function localDateISO(isoTs: string, tz?: string): string {
+  return new Date(isoTs).toLocaleDateString("en-CA", { timeZone: tz });
+}
+
+function localMinOfDay(isoTs: string, tz?: string): number {
+  const hhmm = new Date(isoTs).toLocaleTimeString("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+    timeZone: tz,
+  });
+  const [h, m] = hhmm.split(":").map(Number);
+  return h * 60 + m;
+}
+
+function toMin(hhmm: string): number {
+  const [h, m] = hhmm.split(":").map(Number);
+  return h * 60 + m;
+}
+
+function formatMinLabel(totalMin: number): string {
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  const ap = h >= 12 ? "PM" : "AM";
+  const h12 = h % 12 || 12;
+  return m === 0 ? `${h12} ${ap}` : `${h12}:${String(m).padStart(2, "0")} ${ap}`;
+}
+
+function mondayOfWeek(dateIso: string): string {
+  const d = new Date(`${dateIso}T12:00:00Z`);
+  const diff = (d.getUTCDay() + 6) % 7;
+  d.setUTCDate(d.getUTCDate() - diff);
+  return d.toISOString().slice(0, 10);
 }
 
 function Appointments() {
   const params = useSearchParams();
   const settings = useApi<any>("/api/settings");
   const tz = settings.data?.clinic.timezone as string | undefined;
+
   const [date, setDate] = useState<string>("");
-  const [range, setRange] = useState<"day" | "week">("day");
-  const [view, setView] = useState<"list" | "doctor" | "waitlist">("list");
+  const [view, setView] = useState<"schedule" | "list" | "week" | "waitlist">("schedule");
 
   const [newBooking, setNewBooking] = useState<{ open: boolean; prefill?: BookingPrefill } | null>(
     params.get("new") === "1" ? { open: true } : null,
@@ -48,8 +85,12 @@ function Appointments() {
     if (date) setBlockForm((b) => ({ ...b, date }));
   }, [date]);
 
-  const to = date ? (range === "day" ? date : addDays(date, 6)) : "";
+  const weekStart = date ? mondayOfWeek(date) : "";
+  const weekEnd = weekStart ? addDays(weekStart, 6) : "";
+  const to = date ? (view === "week" ? addDays(date, 6) : date) : "";
+
   const f = useFilters();
+  const weekCountsRes = useApi<any[]>(weekStart ? `/api/appointments?from=${weekStart}&to=${weekEnd}` : null);
   const baseList = useApi<any[]>(date ? `/api/appointments?from=${date}&to=${to}` : null);
   const list = useApi<any[]>(date ? `/api/appointments?from=${date}&to=${to}${f.query ? `&${f.query}` : ""}` : null);
   const blocks = useApi<any[]>(date ? `/api/blocks?from=${date}&to=${to}` : null);
@@ -59,12 +100,13 @@ function Appointments() {
     await Promise.all([
       list.reload({ silent }),
       baseList.reload({ silent }),
+      weekCountsRes.reload({ silent }),
       blocks.reload({ silent }),
       waitlist.reload({ silent }),
     ]);
   };
 
-  // Silent 15-second live polling so AI call bookings show up automatically without disturbing modals
+  // Silent 15-second live polling so AI call bookings arrive automatically
   useEffect(() => {
     if (!date) return;
     const t = setInterval(() => {
@@ -75,7 +117,22 @@ function Appointments() {
     return () => clearInterval(t);
   }, [date, newBooking, showBlock, showWaitAdd, resched, cancelTarget]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Keep open drawer synchronized with refreshed list data
+  // Keyboard shortcuts on Appointments: ArrowLeft / ArrowRight to step days, T for Today
+  useEffect(() => {
+    if (!tz || !date) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (newBooking?.open || showBlock || showWaitAdd || resched || cancelTarget || drawerAppt) return;
+      const tag = (e.target as HTMLElement | null)?.tagName ?? "";
+      if (/INPUT|SELECT|TEXTAREA/.test(tag)) return;
+      if (e.key === "ArrowLeft") setDate((d) => addDays(d, -1));
+      else if (e.key === "ArrowRight") setDate((d) => addDays(d, 1));
+      else if (e.key.toLowerCase() === "t") setDate(todayISO(tz));
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tz, date, newBooking, showBlock, showWaitAdd, resched, cancelTarget, drawerAppt]);
+
+  // Keep open drawer synchronized with refreshed data
   useEffect(() => {
     if (!drawerAppt || !list.data) return;
     const updated = list.data.find((x) => x.id === drawerAppt.id);
@@ -174,7 +231,6 @@ function Appointments() {
     }
   }
 
-  // Summary metrics across the selected day/week (before filter bar narrows it)
   const summaryRows = useMemo(() => baseList.data ?? list.data ?? [], [baseList.data, list.data]);
   const stats = useMemo(() => {
     const active = summaryRows.filter((a) => !["CANCELLED", "RESCHEDULED"].includes(a.status));
@@ -193,35 +249,220 @@ function Appointments() {
     return pmsFilterOnly ? rows.filter((a) => a.pmsSyncStatus === "FAILED" || a.pmsSyncStatus === "TIMED_OUT") : rows;
   }, [list.data, pmsFilterOnly]);
 
-  // Conflict warning inside Block Time modal
+  // Weekly strip days + active visit counts per day
+  const weekStripDays = useMemo(() => {
+    if (!weekStart) return [];
+    const rows = weekCountsRes.data ?? [];
+    return Array.from({ length: 7 }, (_, i) => {
+      const dIso = addDays(weekStart, i);
+      const count = rows.filter(
+        (a) => !["CANCELLED", "RESCHEDULED"].includes(a.status) && localDateISO(a.startAt, tz) === dIso,
+      ).length;
+      const dt = new Date(`${dIso}T12:00:00Z`);
+      return {
+        iso: dIso,
+        wk: dt.toLocaleDateString("en-US", { weekday: "short", timeZone: "UTC" }),
+        dayNum: dt.getUTCDate(),
+        count,
+      };
+    });
+  }, [weekStart, weekCountsRes.data, tz]);
+
   const blockConflicts = useMemo(() => {
     if (!showBlock || !summaryRows.length || !tz) return 0;
     const bDate = blockForm.date || date;
     return summaryRows.filter((a) => {
       if (["CANCELLED", "RESCHEDULED"].includes(a.status)) return false;
       if (blockForm.providerId && a.provider?.id && a.provider.id !== blockForm.providerId) return false;
-      const dStr = new Date(a.startAt).toLocaleDateString("en-CA", { timeZone: tz });
-      if (dStr !== bDate) return false;
+      if (localDateISO(a.startAt, tz) !== bDate) return false;
       const hhmm = new Date(a.startAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: tz });
       return hhmm >= blockForm.startTime && hhmm < blockForm.endTime;
     }).length;
   }, [showBlock, blockForm, date, summaryRows, tz]);
 
   if (!settings.data || !date) return <Loading />;
-  const { services, providers } = settings.data;
+  const { services, providers, clinic } = settings.data;
   const activeProviders = (providers as any[]).filter((p) => p.active);
   const today = todayISO(tz);
-  const tomorrow = addDays(today, 1);
   const waitlistCount = waitlist.data?.length ?? 0;
-
-  // Separate unassigned bookings from doctor-specific columns so nothing renders duplicated across columns
   const unassignedAppts = displayedRows.filter((a) => !a.provider?.id);
 
   function filterByStatus(status: string) {
     setPmsFilterOnly(false);
-    setView("list");
+    if (view === "waitlist") setView("list");
     f.set("status", f.values.status === status ? "" : status);
   }
+
+  // Schedule Grid computation (30-min intervals across active dentist columns)
+  const renderScheduleGrid = () => {
+    const dt = new Date(`${date}T12:00:00Z`);
+    const dayKey = DAY_KEYS[dt.getUTCDay()];
+    const hoursWin = clinic.businessHours?.[dayKey]?.[0] as [string, string] | undefined;
+    const isClosed = !hoursWin;
+    const openMin = hoursWin ? toMin(hoursWin[0]) : 8 * 60;
+    const closeMin = hoursWin ? toMin(hoursWin[1]) : 17 * 60;
+
+    const liveDayAppts = displayedRows.filter((a) => !["CANCELLED", "RESCHEDULED"].includes(a.status));
+    const apptStarts = liveDayAppts.map((a) => localMinOfDay(a.startAt, tz));
+    const apptEnds = liveDayAppts.map((a) => localMinOfDay(a.startAt, tz) + minutesBetween(a.startAt, a.endAt));
+
+    const firstMin = Math.floor(Math.min(openMin, ...(apptStarts.length ? apptStarts : [openMin])) / 60) * 60;
+    const lastMin = Math.ceil(Math.max(closeMin, ...(apptEnds.length ? apptEnds : [closeMin])) / 60) * 60;
+    const totalRows = Math.max(1, (lastMin - firstMin) / 30);
+
+    const cols = [
+      ...activeProviders.map((p) => ({ id: p.id as string, name: p.name as string, isUnassigned: false })),
+      ...(unassignedAppts.length > 0 ? [{ id: "__unassigned__", name: "Any / Unassigned", isUnassigned: true }] : []),
+    ];
+    if (cols.length === 0) cols.push({ id: "__unassigned__", name: "Clinic schedule", isUnassigned: true });
+
+    const nowMin = date === today ? localMinOfDay(new Date().toISOString(), tz) : null;
+    const showNowLine = nowMin !== null && nowMin >= firstMin && nowMin <= lastMin;
+    const nowTopPx = showNowLine ? 42 + ((nowMin! - firstMin) / 30) * 40 : 0;
+
+    return (
+      <div className="sch-wrap">
+        <div
+          className="sch"
+          style={{
+            gridTemplateColumns: `68px repeat(${cols.length}, minmax(220px, 1fr))`,
+            gridTemplateRows: `42px repeat(${totalRows}, 40px)`,
+          }}
+        >
+          <div className="sch-h" style={{ justifyContent: "flex-end", color: "var(--muted)", fontSize: 11 }}>Time</div>
+          {cols.map((col, ci) => (
+            <div key={col.id} className="sch-h" style={{ gridColumn: ci + 2, gridRow: 1 }}>
+              <span>{col.name}</span>
+              {!col.isUnassigned && (
+                <button
+                  type="button"
+                  className="small"
+                  onClick={() => setNewBooking({ open: true, prefill: { providerId: col.id } })}
+                >
+                  + Book
+                </button>
+              )}
+            </div>
+          ))}
+
+          {Array.from({ length: totalRows }, (_, r) => {
+            const slotMin = firstMin + r * 30;
+            const slotHHMM = `${String(Math.floor(slotMin / 60)).padStart(2, "0")}:${String(slotMin % 60).padStart(2, "0")}`;
+            const isPastToday = date < today || (date === today && nowMin !== null && slotMin <= nowMin);
+            return (
+              <div key={`r-${r}`} style={{ display: "contents" }}>
+                <div className="sch-t" style={{ gridRow: r + 2 }}>
+                  {r % 2 === 0 ? formatMinLabel(slotMin) : ""}
+                </div>
+                {cols.map((col, ci) => {
+                  const outsideHours = isClosed || slotMin < openMin || slotMin >= closeMin;
+                  const filteredOut = !col.isUnassigned && f.values.providerId && f.values.providerId !== col.id;
+                  const blockedHere = (blocks.data ?? []).some((b) => {
+                    if (b.providerId && b.providerId !== col.id) return false;
+                    const bs = localMinOfDay(b.startAt, tz);
+                    const be = localMinOfDay(b.endAt, tz);
+                    return slotMin >= bs && slotMin < be;
+                  });
+                  const disabled = col.isUnassigned || outsideHours || isPastToday || blockedHere || !!filteredOut;
+                  return (
+                    <button
+                      key={`c-${ci}-${r}`}
+                      type="button"
+                      className="sch-slot"
+                      style={{ gridRow: r + 2, gridColumn: ci + 2 }}
+                      disabled={disabled}
+                      onClick={() =>
+                        setNewBooking({
+                          open: true,
+                          prefill: { providerId: col.isUnassigned ? null : col.id, preferredDate: date, preferredTime: slotHHMM },
+                        })
+                      }
+                    >
+                      {disabled ? "" : `+ ${formatMinLabel(slotMin)}`}
+                    </button>
+                  );
+                })}
+              </div>
+            );
+          })}
+
+          {/* Blocked time cards */}
+          {cols.map((col, ci) =>
+            (blocks.data ?? [])
+              .filter((b) => !col.isUnassigned && (!b.providerId || b.providerId === col.id))
+              .map((b) => {
+                const bs = Math.max(firstMin, localMinOfDay(b.startAt, tz));
+                const be = Math.min(lastMin, localMinOfDay(b.endAt, tz));
+                if (be <= bs) return null;
+                const rStart = Math.floor((bs - firstMin) / 30);
+                const rSpan = Math.max(1, Math.ceil((be - bs) / 30));
+                return (
+                  <div
+                    key={`blk-${col.id}-${b.id}`}
+                    className="sch-block"
+                    style={{ gridRow: `${rStart + 2} / span ${rSpan}`, gridColumn: ci + 2 }}
+                  >
+                    <span><b>{fmtTime(b.startAt, tz)}–{fmtTime(b.endAt, tz)}</b> · {b.reason}</span>
+                    <button type="button" onClick={() => removeBlock(b.id)} aria-label="Remove block" style={{ border: 0, background: "none", padding: 0, color: "inherit", fontWeight: 700 }}>×</button>
+                  </div>
+                );
+              }),
+          )}
+
+          {/* Appointment cards */}
+          {cols.map((col, ci) => {
+            const colAppts = liveDayAppts.filter((a) => (col.isUnassigned ? !a.provider?.id : a.provider?.id === col.id));
+            return colAppts.map((a, idx) => {
+              const sMin = localMinOfDay(a.startAt, tz);
+              const dur = minutesBetween(a.startAt, a.endAt);
+              const rStart = Math.max(0, Math.floor((sMin - firstMin) / 30));
+              const rSpan = Math.max(1, Math.min(Math.ceil(dur / 30), totalRows - rStart));
+              // Detect sibling overlap within same column & hour slot so multi-capacity slots split cleanly
+              const siblings = colAppts.filter((other) => {
+                const os = localMinOfDay(other.startAt, tz);
+                const oe = os + minutesBetween(other.startAt, other.endAt);
+                return sMin < oe && os < sMin + dur;
+              });
+              const overlapStyle: React.CSSProperties =
+                siblings.length > 1
+                  ? {
+                      width: `calc(${100 / siblings.length}% - 8px)`,
+                      marginLeft: `calc(${(siblings.indexOf(a) * 100) / siblings.length}% + 4px)`,
+                    }
+                  : {};
+              return (
+                <button
+                  key={`${a.id}-${idx}`}
+                  type="button"
+                  className={`sch-ev ${a.status}`}
+                  style={{ gridRow: `${rStart + 2} / span ${rSpan}`, gridColumn: ci + 2, ...overlapStyle }}
+                  onClick={() => setDrawerAppt(a)}
+                >
+                  <div className="row" style={{ width: "100%", justifyContent: "space-between", gap: 6, flexWrap: "nowrap" }}>
+                    <b className="num" style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {fmtTime(a.startAt, tz)} · {patientName(a.patient)}
+                    </b>
+                    {a.patient.isNew && <span className="badge NEW" style={{ fontSize: 10, padding: "1px 6px" }}>new</span>}
+                  </div>
+                  <div className="small muted" style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: "100%" }}>
+                    {a.service?.name ?? a.reason ?? "Visit"}
+                    {a.pmsSyncStatus === "FAILED" || a.pmsSyncStatus === "TIMED_OUT" ? " · PMS failed" : ""}
+                  </div>
+                </button>
+              );
+            });
+          })}
+
+          {showNowLine && <div className="sch-now" style={{ top: nowTopPx }} title={`Current time (${fmtTime(new Date().toISOString(), tz)})`} />}
+        </div>
+        {isClosed && (
+          <div className="empty" style={{ borderTop: "1px solid var(--line-soft)" }}>
+            Clinic hours are closed on this day (editable in <Link href="/settings?tab=hours">Settings → Hours</Link>).
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <>
@@ -235,11 +476,15 @@ function Appointments() {
             </span>
           </div>
           <div className="muted" style={{ marginTop: 3 }}>
-            Manage check-ins, confirmations, waitlist &amp; doctor schedules. Click any patient row for full details.
+            {view === "waitlist"
+              ? "Call or book waitlist patients as soon as openings appear."
+              : view === "week"
+                ? `7-day schedule starting ${fmtDate(`${date}T12:00:00Z`, tz)} · Click any row for actions & patient check.`
+                : `${new Date(`${date}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric", timeZone: "UTC" })} · Click an empty slot to book, or a visit to check in.`}
           </div>
         </div>
         <div className="row" style={{ gap: 8 }}>
-          <Link className="btn btn-secondary" href="/slots">Manage slots</Link>
+          <Link className="btn btn-secondary" href="/slots">Slots</Link>
           <button type="button" onClick={() => window.print()}>Print</button>
           <button type="button" onClick={() => setShowBlock(true)}>+ Block time</button>
           <button type="button" className="primary" onClick={() => setNewBooking({ open: true })}>+ New appointment</button>
@@ -249,7 +494,7 @@ function Appointments() {
       {view !== "waitlist" && (
         <div className="appt-kpis" style={{ marginBottom: 14 }}>
           <button type="button" className={`card appt-kpi ${!f.values.status && !pmsFilterOnly ? "on" : ""}`} onClick={() => { setPmsFilterOnly(false); f.set("status", ""); }}>
-            <div className="k">{range === "day" ? "Scheduled today" : "Scheduled (7d)"}</div>
+            <div className="k">{view === "week" ? "Scheduled (7d)" : "Scheduled"}</div>
             <div className="v">{stats.total}</div>
           </button>
           <button type="button" className={`card appt-kpi ${f.values.status === "BOOKED" ? "on" : ""}`} onClick={() => filterByStatus("BOOKED")}>
@@ -277,44 +522,51 @@ function Appointments() {
         </div>
       )}
 
-      <div className="card" style={{ marginBottom: 14, padding: "14px 18px" }}>
-        <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
-          {view !== "waitlist" && (
-            <>
-              <button type="button" aria-label="Previous date" onClick={() => setDate(addDays(date, range === "day" ? -1 : -7))}>←</button>
-              <input type="date" value={date} onChange={(e) => setDate(e.target.value)} style={{ width: 162 }} />
-              <button type="button" aria-label="Next date" onClick={() => setDate(addDays(date, range === "day" ? 1 : 7))}>→</button>
-              <button type="button" className={date === today ? "chip on" : "chip"} onClick={() => setDate(today)}>Today</button>
-              <button type="button" className={date === tomorrow ? "chip on" : "chip"} onClick={() => setDate(tomorrow)}>Tomorrow</button>
-              <select value={range} onChange={(e) => setRange(e.target.value as "day" | "week")} style={{ width: 112 }}>
-                <option value="day">Day</option>
-                <option value="week">7 days</option>
-              </select>
-            </>
-          )}
-          <div className="grow" />
-          <div className="seg-toggle">
-            <button type="button" className={view === "list" ? "on" : ""} onClick={() => setView("list")}>Schedule list</button>
-            <button type="button" className={view === "doctor" ? "on" : ""} onClick={() => { setView("doctor"); setRange("day"); }}>By doctor</button>
-            <button type="button" className={view === "waitlist" ? "on" : ""} onClick={() => setView("waitlist")}>
-              Waitlist{waitlistCount > 0 && <span className="dot" style={{ background: "#0d7a6f", marginLeft: 5 }}>{waitlistCount}</span>}
-            </button>
+      {/* Quick Date Jump + Mode Switcher Toolbar */}
+      <div className="row" style={{ justifyContent: "space-between", marginBottom: 12, gap: 10 }}>
+        {view !== "waitlist" ? (
+          <div className="row" style={{ gap: 8 }}>
+            <div className="seg-toggle" title="Quick date jump">
+              <button type="button" onClick={() => setDate(addDays(date, -7))}>-1W</button>
+              <button type="button" className={date === today ? "on" : ""} onClick={() => setDate(today)}>Today</button>
+              <button type="button" className={date === addDays(today, 1) ? "on" : ""} onClick={() => setDate(addDays(today, 1))}>Tomorrow</button>
+              <button type="button" onClick={() => setDate(addDays(date, 7))}>+1W</button>
+            </div>
+            <input type="date" value={date} onChange={(e) => e.target.value && setDate(e.target.value)} style={{ width: 158, padding: "6px 10px" }} aria-label="Jump to date" />
           </div>
-        </div>
+        ) : <div />}
 
-        {view !== "waitlist" && blocks.data && blocks.data.length > 0 && (
-          <div className="row" style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--line-soft)", gap: 6, flexWrap: "wrap" }}>
-            <span className="small muted" style={{ fontWeight: 600 }}>Blocked times:</span>
-            {blocks.data.map((b) => (
-              <span key={b.id} className="badge CANCELLED" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                {range === "week" && `${fmtDate(b.startAt, tz)} · `}
-                {b.providerName} · {fmtTime(b.startAt, tz)}–{fmtTime(b.endAt, tz)} ({b.reason})
-                <button type="button" aria-label={`Remove block ${b.reason}`} onClick={() => removeBlock(b.id)} style={{ border: 0, background: "none", cursor: "pointer", padding: 0, fontWeight: 700, color: "inherit" }}>×</button>
-              </span>
+        <div className="seg-toggle">
+          <button type="button" className={view === "schedule" ? "on" : ""} onClick={() => setView("schedule")}>Schedule</button>
+          <button type="button" className={view === "list" ? "on" : ""} onClick={() => setView("list")}>List</button>
+          <button type="button" className={view === "week" ? "on" : ""} onClick={() => setView("week")}>7 days</button>
+          <button type="button" className={view === "waitlist" ? "on" : ""} onClick={() => setView("waitlist")}>
+            Waitlist{waitlistCount > 0 && <span className="dot" style={{ background: "#0d7a6f", marginLeft: 5 }}>{waitlistCount}</span>}
+          </button>
+        </div>
+      </div>
+
+      {/* 7-Day Interactive Week Strip */}
+      {view !== "waitlist" && view !== "week" && (
+        <div className="wk">
+          <button type="button" className="small" aria-label="Previous day" onClick={() => setDate(addDays(date, -1))}>‹</button>
+          <div className="days">
+            {weekStripDays.map((d) => (
+              <button
+                key={d.iso}
+                type="button"
+                className={d.iso === date ? "on" : d.iso === today ? "now" : ""}
+                onClick={() => setDate(d.iso)}
+              >
+                {d.wk}
+                <b>{d.dayNum}</b>
+                <span>{d.count ? `${d.count} visit${d.count > 1 ? "s" : ""}` : "—"}</span>
+              </button>
             ))}
           </div>
-        )}
-      </div>
+          <button type="button" className="small" aria-label="Next day" onClick={() => setDate(addDays(date, 1))}>›</button>
+        </div>
+      )}
 
       <ErrorBox error={error || list.error || waitlist.error} />
 
@@ -323,7 +575,7 @@ function Appointments() {
           <div className="row" style={{ justifyContent: "space-between", padding: "16px 20px", borderBottom: "1px solid var(--line-soft)" }}>
             <div>
               <h2 style={{ margin: 0 }}>Priority waitlist ({waitlistCount})</h2>
-              <div className="small muted">Call or book directly when a slot opens — booking marks the waitlist item done automatically.</div>
+              <div className="small muted">Call or book directly when a slot opens — booking marks the waitlist entry done automatically.</div>
             </div>
             <button type="button" className="primary" onClick={() => setShowWaitAdd(true)}>+ Add to waitlist</button>
           </div>
@@ -390,78 +642,6 @@ function Appointments() {
             </table>
           )}
         </div>
-      ) : view === "doctor" ? (
-        <div className="grid" style={{ gridTemplateColumns: `repeat(${Math.max(1, activeProviders.length + (unassignedAppts.length > 0 ? 1 : 0))}, minmax(260px, 1fr))`, gap: 14 }}>
-          {[
-            ...activeProviders,
-            ...(unassignedAppts.length > 0 ? [{ id: "__unassigned__", name: "Any / Unassigned" }] : []),
-          ].map((doc) => {
-            const docAppts = displayedRows.filter((a) => doc.id === "__unassigned__" ? !a.provider?.id : a.provider?.id === doc.id);
-            const docBlocks = (blocks.data ?? []).filter((b) => doc.id !== "__unassigned__" && (!b.providerId || b.providerId === doc.id));
-            const cameCount = docAppts.filter((a) => a.status === "SHOWED").length;
-            return (
-              <div key={doc.id} className="card" style={{ padding: 14 }}>
-                <div className="row" style={{ justifyContent: "space-between", marginBottom: 12, paddingBottom: 10, borderBottom: "1px solid var(--line-soft)" }}>
-                  <div>
-                    <h2 style={{ margin: 0 }}>{doc.name}</h2>
-                    <div className="small muted">{docAppts.length} visit{docAppts.length === 1 ? "" : "s"}{cameCount > 0 ? ` · ${cameCount} came` : ""}</div>
-                  </div>
-                  {doc.id !== "__unassigned__" && (
-                    <button
-                      type="button"
-                      className="small"
-                      onClick={() => setNewBooking({ open: true, prefill: { providerId: doc.id } })}
-                    >
-                      + Book
-                    </button>
-                  )}
-                </div>
-
-                {docBlocks.map((b) => (
-                  <div key={b.id} className="doc-block-pill">
-                    <span><b>{fmtTime(b.startAt, tz)}–{fmtTime(b.endAt, tz)}</b> · {b.reason}</span>
-                    <button type="button" onClick={() => removeBlock(b.id)} aria-label="Remove block">×</button>
-                  </div>
-                ))}
-
-                {docAppts.length === 0 ? (
-                  <div className="empty" style={{ padding: "24px 12px" }}>No bookings on this schedule</div>
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    {docAppts.map((a) => {
-                      const open = a.status === "BOOKED" || a.status === "CONFIRMED";
-                      return (
-                        <div key={a.id} className="doc-appt-card" onClick={() => setDrawerAppt(a)}>
-                          <div className="row" style={{ justifyContent: "space-between" }}>
-                            <b className="num">{fmtTime(a.startAt, tz)}</b>
-                            <Badge value={a.status} />
-                          </div>
-                          <div className="row" style={{ gap: 8, marginTop: 6 }}>
-                            <Avatar name={patientName(a.patient)} size={24} />
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontWeight: 600, fontSize: 13.5 }}>{patientName(a.patient)}</div>
-                              <div className="small muted">{a.service?.name ?? a.reason ?? "Visit"} · {minutesBetween(a.startAt, a.endAt)}m</div>
-                            </div>
-                          </div>
-                          {open && (
-                            <div className="row" style={{ gap: 5, marginTop: 8 }} onClick={(e) => e.stopPropagation()}>
-                              {a.status === "BOOKED" && (
-                                <button type="button" className="small" disabled={busyId === a.id} onClick={() => setStatus(a.id, "CONFIRMED")}>Confirm</button>
-                              )}
-                              <button type="button" className="small green" disabled={busyId === a.id} onClick={() => setStatus(a.id, "SHOWED")}>Came</button>
-                              <button type="button" className="small red" disabled={busyId === a.id} onClick={() => setStatus(a.id, "NO_SHOW")}>No-show</button>
-                              <button type="button" className="small" onClick={() => setResched(a)}>Move</button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
       ) : (
         <div className="card" style={{ padding: 0, overflow: "hidden" }}>
           <FilterBar
@@ -473,10 +653,14 @@ function Appointments() {
               { key: "source", type: "select", label: "Booked by: anyone", options: [["AI", "AI receptionist"], ["STAFF", "Staff"]] },
             ]}
           />
-          {list.loading && !list.data ? <Loading /> : displayedRows.length === 0 ? (
+          {list.loading && !list.data ? (
+            <Loading />
+          ) : view === "schedule" ? (
+            renderScheduleGrid()
+          ) : displayedRows.length === 0 ? (
             <div className="empty-state">
               <b style={{ fontSize: 14 }}>{pmsFilterOnly || f.active ? "No appointments match these filters" : "No appointments on this day"}</b>
-              <div className="small muted">Book a new patient visit or check open times in Slots.</div>
+              <div className="small muted">Book a new patient visit or click any open slot in Schedule view.</div>
               <div className="row" style={{ marginTop: 6 }}>
                 <button type="button" className="primary small" onClick={() => setNewBooking({ open: true })}>+ New appointment</button>
                 {(f.active || pmsFilterOnly) && <button type="button" className="small" onClick={() => { setPmsFilterOnly(false); f.clear(); }}>Clear filters</button>}
@@ -494,7 +678,7 @@ function Appointments() {
                   return (
                     <tr key={a.id} className="clickable" onClick={() => setDrawerAppt(a)}>
                       <td className="num" style={{ whiteSpace: "nowrap" }}>
-                        {range === "week" && <span className="appt-day-tag">{fmtDate(a.startAt, tz)}</span>}
+                        {view === "week" && <span className="appt-day-tag">{fmtDate(a.startAt, tz)}</span>}
                         <b>{fmtTime(a.startAt, tz)}</b>
                         <div className="small muted">{dur}m</div>
                       </td>
