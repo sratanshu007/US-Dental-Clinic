@@ -56,7 +56,7 @@ export default function Calls() {
                   <td><Badge value={c.direction} label={c.direction === "INBOUND" ? "incoming" : "outbound"} /></td>
                   <td>{c.patient ? patientName(c.patient) : fmtPhone(c.direction === "INBOUND" ? c.fromNumber : c.toNumber)}</td>
                   <td>{PURPOSE[c.purpose]}</td>
-                  <td>{!c.endedAt ? <span className="badge SHOWED">● Live</span> : c.outcome ? <span className="badge">{c.outcome.toLowerCase()}</span> : "—"}{c.needsReview && <span className="badge warn" title="Slow reply or failed lookup on this call" style={{ marginLeft: 6 }}>review</span>}</td>
+                  <td>{!c.endedAt ? <span className="badge SHOWED">● Live</span> : c.outcome ? <Badge value={c.outcome} /> : "—"}{c.needsReview && <span className="badge warn" title="Slow reply or failed lookup on this call" style={{ marginLeft: 6 }}>review</span>}</td>
                   <td className="muted">{!c.endedAt ? "In progress" : c.durationSec ? `${Math.floor(c.durationSec / 60)}:${String(c.durationSec % 60).padStart(2, "0")}` : "—"}</td>
                 </tr>
               ))}

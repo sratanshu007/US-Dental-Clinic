@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { use, useMemo, useState } from "react";
-import { fmtDateTime, fmtPhone, patientName } from "@/lib/api";
-import { Avatar, Badge, ErrorBox, Loading, useApi } from "@/components/ui";
+import { api, fmtDateTime, fmtPhone, patientName } from "@/lib/api";
+import BookingModal from "@/components/BookingModal";
+import { Avatar, Badge, ErrorBox, Loading, Modal, useApi } from "@/components/ui";
 
 interface Turn {
   speaker: "ai" | "caller";
@@ -38,14 +39,44 @@ function fmtDuration(sec?: number | null): string {
 export default function CallPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const { data: c, error } = useApi<any>(`/api/calls/${id}`);
+  const settings = useApi<any>("/api/settings");
   const [copied, setCopied] = useState(false);
+  const [showBook, setShowBook] = useState(false);
+  const [showWait, setShowWait] = useState(false);
+  const [waitNotes, setWaitNotes] = useState("");
+  const [waitMsg, setWaitMsg] = useState<string | null>(null);
+  const [waitErr, setWaitErr] = useState<string | null>(null);
 
   const turns = useMemo(() => (c?.transcript ? parseTranscript(c.transcript) : []), [c?.transcript]);
 
   if (!c) return error ? <ErrorBox error={error} /> : <Loading />;
 
   const callerLabel = c.patient ? patientName(c.patient) : "Caller";
-  const phoneStr = fmtPhone(c.direction === "INBOUND" ? c.fromNumber : c.toNumber);
+  const callerPhone = c.direction === "INBOUND" ? c.fromNumber : c.toNumber;
+  const phoneStr = fmtPhone(callerPhone);
+  const tz = settings.data?.clinic.timezone;
+  const services = settings.data?.services ?? [];
+  const providers = settings.data?.providers ?? [];
+
+  async function addCallToWaitlist(e: React.FormEvent) {
+    e.preventDefault();
+    setWaitErr(null);
+    try {
+      await api("/api/waitlist", {
+        method: "POST",
+        body: {
+          phone: callerPhone,
+          firstName: c.patient?.firstName || "Caller",
+          lastName: c.patient?.lastName || undefined,
+          notes: waitNotes || c.summary?.slice(0, 180) || "From call log",
+        },
+      });
+      setShowWait(false);
+      setWaitMsg("Added caller to waitlist.");
+    } catch (err: any) {
+      setWaitErr(err.message);
+    }
+  }
 
   async function copyTranscript() {
     if (!c?.transcript) return;
@@ -74,7 +105,17 @@ export default function CallPage({ params }: { params: Promise<{ id: string }> }
             {fmtDateTime(c.startedAt)} · Duration {fmtDuration(c.durationSec)} · {phoneStr}
           </div>
         </div>
+        <div className="row" style={{ gap: 8 }}>
+          {c.patient?.id && (
+            <Link className="btn btn-secondary" href={`/messages?patientId=${c.patient.id}`}>Text caller</Link>
+          )}
+          <button type="button" onClick={() => setShowWait(true)}>+ Add to waitlist</button>
+          <button type="button" className="primary" onClick={() => setShowBook(true)} disabled={!settings.data}>+ Book appointment</button>
+        </div>
       </div>
+
+      {waitMsg && <div className="ok">{waitMsg}</div>}
+      <ErrorBox error={waitErr} />
 
       <div className="call-layout">
         <div style={{ display: "grid", gap: 14 }}>
@@ -177,6 +218,41 @@ export default function CallPage({ params }: { params: Promise<{ id: string }> }
           )}
         </div>
       </div>
+
+      {showBook && tz && (
+        <BookingModal
+          tz={tz}
+          services={services}
+          providers={providers}
+          prefill={{
+            patientId: c.patient?.id,
+            phone: callerPhone ?? "",
+            firstName: c.patient?.firstName ?? "",
+            lastName: c.patient?.lastName ?? "",
+            reason: c.summary?.slice(0, 120) ?? undefined,
+          }}
+          onClose={() => setShowBook(false)}
+          onDone={() => { setShowBook(false); setWaitMsg("Appointment booked from call."); }}
+        />
+      )}
+
+      {showWait && (
+        <Modal title="Add caller to waitlist" onClose={() => setShowWait(false)}>
+          <form onSubmit={addCallToWaitlist}>
+            <div className="small muted" style={{ marginBottom: 10 }}>
+              Caller: <b>{callerLabel}</b> ({phoneStr})
+            </div>
+            <div className="field">
+              <label>Notes for front desk</label>
+              <textarea value={waitNotes} onChange={(e) => setWaitNotes(e.target.value)} placeholder="Preferred day/time or treatment needed…" />
+            </div>
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" onClick={() => setShowWait(false)}>Cancel</button>
+              <button type="submit" className="primary">Save to waitlist</button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </>
   );
 }

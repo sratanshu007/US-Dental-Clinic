@@ -15,15 +15,27 @@ const linkFor = (l: string) => (l.startsWith("/appointments/") ? "/appointments"
 export default function Notifications() {
   const f = useFilters();
   const { data, error, loading, reload } = useApi<any[]>(`/api/notifications${f.query ? `?${f.query}` : ""}`);
+  const markReadAll = () =>
+    api("/api/notifications/read-all", { method: "POST" })
+      .then(() => {
+        window.dispatchEvent(new Event("notifications-changed"));
+        return reload();
+      })
+      .catch(() => {});
+
   useEffect(() => {
-    if (!f.values.unread && data?.some((n) => !n.readAt)) api("/api/notifications/read-all", { method: "POST" }).catch(() => {});
+    if (!f.values.unread && data?.some((n) => !n.readAt)) {
+      api("/api/notifications/read-all", { method: "POST" })
+        .then(() => window.dispatchEvent(new Event("notifications-changed")))
+        .catch(() => {});
+    }
   }, [data, f.values.unread]);
 
   return (
     <>
       <div className="page-head">
         <div><h1>Notifications</h1><div className="muted">The same alerts the mobile app sends. No patient details in alerts (HIPAA).</div></div>
-        <button onClick={() => api("/api/notifications/read-all", { method: "POST" }).then(reload)}>Mark all read</button>
+        <button onClick={() => void markReadAll()}>Mark all read</button>
       </div>
       <ErrorBox error={error} />
       <div className="card" style={{ padding: 0 }}>

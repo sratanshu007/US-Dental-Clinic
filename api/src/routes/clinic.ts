@@ -176,12 +176,16 @@ clinicRouter.post("/appointments", ah(async (req, res) => {
     phone: z.string(), firstName: z.string().optional(), lastName: z.string().optional(), email: z.string().email().optional(),
     startAt: z.string(), serviceId: z.string().optional(), providerId: z.string().optional(), reason: z.string().max(200).optional(),
     smsConsent: z.boolean().optional(), callConsent: z.boolean().optional(), dateOfBirth: z.string().optional(),
-    insurance: z.string().max(200).optional(),
+    insurance: z.string().max(200).optional(), waitlistId: z.string().optional(),
   }).parse(req.body);
   if (b.dateOfBirth && !normalizeDob(b.dateOfBirth)) throw badRequest("Invalid date of birth");
   const phone = normalizeUsPhone(b.phone);
   if (!phone) throw badRequest("Invalid phone number");
   const { appointment: appt } = await bookAppointment({ ...b, clinicId, patientPhone: phone, source: "STAFF" });
+  if (b.waitlistId) {
+    await db.update(schema.waitlist).set({ status: "BOOKED" })
+      .where(and(eq(schema.waitlist.id, b.waitlistId), eq(schema.waitlist.clinicId, clinicId)));
+  }
   await audit(req, { action: "CREATE_APPOINTMENT", entity: "appointment", entityId: appt.id, clinicId });
   res.status(201).json(appt);
 }));
@@ -237,6 +241,7 @@ clinicRouter.get("/patients", ah(async (req, res) => {
     consent: z.enum(["all", "nosms", "nocall", "optout"]).optional(), upcoming: z.enum(["yes", "no"]).optional(),
   }).parse(req.query);
   const term = q?.trim();
+  const digits = term?.replace(/\D/g, "") ?? "";
   const P = schema.patients;
   const upcomingSql = sql`exists (select 1 from appointments a where a.patient_id = ${P.id} and a.start_at > now() and a.status in ('BOOKED','CONFIRMED'))`;
   const rows = await db.query.patients.findMany({
@@ -250,7 +255,8 @@ clinicRouter.get("/patients", ah(async (req, res) => {
         ? or(
             ilike(schema.patients.firstName, `%${term}%`),
             ilike(schema.patients.lastName, `%${term}%`),
-            ilike(schema.patients.phone, `%${term.replace(/\D/g, "") || term}%`),
+            ilike(sql`trim(coalesce(${schema.patients.firstName}, '') || ' ' || coalesce(${schema.patients.lastName}, ''))`, `%${term}%`),
+            ...(digits.length >= 2 ? [ilike(schema.patients.phone, `%${digits}%`)] : []),
           )
         : undefined,
     ),

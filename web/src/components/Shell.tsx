@@ -121,7 +121,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
     }
   }, [router]);
 
-  // unread notifications badge
+  // unread notifications & CRM badges (listen for instant local updates too)
   useEffect(() => {
     if (!user || (user.role === "SUPER_ADMIN" && !session.clinicId)) return;
     const load = () => {
@@ -130,7 +130,13 @@ export default function Shell({ children }: { children: React.ReactNode }) {
     };
     load();
     const t = setInterval(load, 60_000);
-    return () => clearInterval(t);
+    window.addEventListener("notifications-changed", load);
+    window.addEventListener("crm-changed", load);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener("notifications-changed", load);
+      window.removeEventListener("crm-changed", load);
+    };
   }, [user, plan?.features.crm]);
 
   // idle logout

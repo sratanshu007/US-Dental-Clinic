@@ -62,7 +62,7 @@ export default function Patients() {
               <div className="field"><label>First name *</label><input required value={form.firstName} onChange={(e) => setForm({ ...form, firstName: e.target.value })} /></div>
               <div className="field"><label>Last name</label><input value={form.lastName} onChange={(e) => setForm({ ...form, lastName: e.target.value })} /></div>
             </div>
-            <div className="field"><label>Date of birth</label><input value={form.dateOfBirth} onChange={(e) => setForm({ ...form, dateOfBirth: e.target.value })} placeholder="MM/DD/YYYY" /></div>
+            <div className="field"><label>Date of birth</label><input type="date" value={form.dateOfBirth} onChange={(e) => setForm({ ...form, dateOfBirth: e.target.value })} /></div>
             <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
               <button type="button" onClick={() => setAdding(false)}>Cancel</button>
               <button type="submit" className="primary" disabled={saving}>{saving ? "Saving…" : "Save"}</button>

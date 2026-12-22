@@ -1,19 +1,22 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 
-/** Load data from the API with loading / error state and a reload function. */
+/** Load data from the API with loading / error state and silent refresh support. */
 export function useApi<T>(path: string | null) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(!!path);
+  const loadedPath = useRef<string | null>(null);
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (opts?: { silent?: boolean }) => {
     if (!path) return;
-    setLoading(true);
+    if (!opts?.silent && loadedPath.current !== path) setLoading(true);
     try {
-      setData(await api<T>(path));
+      const next = await api<T>(path);
+      loadedPath.current = path;
+      setData(next);
       setError(null);
     } catch (e: any) {
       setError(e.message);

@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { api, fmtDateTime, fmtPhone, session } from "@/lib/api";
 import FilterBar, { useFilters } from "@/components/FilterBar";
 import SecurityPanel from "@/components/SecurityPanel";
@@ -9,17 +10,20 @@ import { ErrorBox, Loading, useApi } from "@/components/ui";
 const DAYS: [string, string][] = [["mon", "Monday"], ["tue", "Tuesday"], ["wed", "Wednesday"], ["thu", "Thursday"], ["fri", "Friday"], ["sat", "Saturday"], ["sun", "Sunday"]];
 const TABS = ["Clinic & AI", "Hours", "Services & dentists", "Follow-ups & texts", "Plan & billing", "Practice software", "Team", "Security", "Audit log"] as const;
 
-export default function Settings() {
+function Settings() {
+  const params = useSearchParams();
   const adminNoClinic = session.user?.role === "SUPER_ADMIN" && !session.clinicId;
   const { data, error, reload } = useApi<any>(adminNoClinic ? null : "/api/settings");
   const [tab, setTab] = useState<(typeof TABS)[number]>(adminNoClinic ? "Security" : "Clinic & AI");
-  // Deep links: /settings?tab=plan (upgrade prompts, billing banners)
+  // Reactive deep links: /settings?tab=plan | clinic | hours | team | followups | security
+  const qTab = params.get("tab");
+  const qBilling = params.get("billing");
   useEffect(() => {
-    const t = new URLSearchParams(window.location.search).get("tab");
-    if (t === "plan" || new URLSearchParams(window.location.search).get("billing")) setTab("Plan & billing");
+    if (adminNoClinic) return;
+    if (qTab === "plan" || qBilling) { setTab("Plan & billing"); return; }
     const map: Record<string, (typeof TABS)[number]> = { clinic: "Clinic & AI", hours: "Hours", team: "Services & dentists", followups: "Follow-ups & texts", security: "Security" };
-    if (t && map[t]) setTab(map[t]);
-  }, []);
+    if (qTab && map[qTab]) setTab(map[qTab]);
+  }, [qTab, qBilling, adminNoClinic]);
   const [c, setC] = useState<any>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -667,4 +671,8 @@ function PracticeSoftware({ providers, services }: { providers: any[]; services:
       {form.type === "NONE" && data.type !== "NONE" && <button className="primary" onClick={save}>Turn off sync</button>}
     </div>
   );
+}
+
+export default function SettingsPage() {
+  return <Suspense><Settings /></Suspense>;
 }
