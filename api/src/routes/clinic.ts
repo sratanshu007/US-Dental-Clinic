@@ -61,8 +61,30 @@ clinicRouter.get("/dashboard", ah(async (req, res) => {
   const clinic = await getClinic(clinicId);
   const now = new Date();
   const tzNow = DateTime.now().setZone(clinic.timezone);
-  const [today, upcoming, [{ n: openLeads }], last7, [crm], [tasks], recentCalls] = await Promise.all([
-    dailySummary(clinicId, tzNow.toISODate()!, clinic),
+  const todayIso = tzNow.toISODate()!;
+  const todayStart = tzNow.startOf("day").toJSDate();
+  const todayEnd = tzNow.endOf("day").toJSDate();
+  const tomorrow = tzNow.plus({ days: 1 });
+  const tomorrowStart = tomorrow.startOf("day").toJSDate();
+  const tomorrowEnd = tomorrow.endOf("day").toJSDate();
+  const urgentSince = new Date(now.getTime() - 48 * 3600_000);
+
+  const [
+    today,
+    upcoming,
+    [{ n: openLeads }],
+    last7,
+    [crm],
+    [tasks],
+    recentCalls,
+    todayQueue,
+    tomorrowUnconfirmed,
+    urgentCalls,
+    newLeadsList,
+    waitlistRows,
+    rawSlots,
+  ] = await Promise.all([
+    dailySummary(clinicId, todayIso, clinic),
     db.query.appointments.findMany({
       where: and(
         eq(schema.appointments.clinicId, clinicId),
@@ -80,7 +102,7 @@ clinicRouter.get("/dashboard", ah(async (req, res) => {
     rangeSummary(
       clinicId,
       tzNow.minus({ days: 6 }).toISODate()!,
-      tzNow.toISODate()!,
+      todayIso,
       clinic,
     ),
     db.select({
@@ -96,10 +118,89 @@ clinicRouter.get("/dashboard", ah(async (req, res) => {
       orderBy: desc(schema.calls.startedAt),
       limit: 6,
     }),
+    db.query.appointments.findMany({
+      where: and(
+        eq(schema.appointments.clinicId, clinicId),
+        gte(schema.appointments.startAt, todayStart),
+        lt(schema.appointments.startAt, todayEnd),
+        inArray(schema.appointments.status, ["BOOKED", "CONFIRMED", "SHOWED", "NO_SHOW"]),
+      ),
+      with: { patient: true, provider: true, service: true },
+      orderBy: asc(schema.appointments.startAt),
+    }),
+    db.query.appointments.findMany({
+      where: and(
+        eq(schema.appointments.clinicId, clinicId),
+        gte(schema.appointments.startAt, tomorrowStart),
+        lt(schema.appointments.startAt, tomorrowEnd),
+        eq(schema.appointments.status, "BOOKED"),
+      ),
+      with: { patient: true, provider: true, service: true },
+      orderBy: asc(schema.appointments.startAt),
+      limit: 10,
+    }),
+    db.query.calls.findMany({
+      where: and(
+        eq(schema.calls.clinicId, clinicId),
+        gte(schema.calls.startedAt, urgentSince),
+        or(eq(schema.calls.outcome, "TRANSFERRED"), eq(schema.calls.needsReview, true)),
+      ),
+      with: { patient: true },
+      orderBy: desc(schema.calls.startedAt),
+      limit: 8,
+    }),
+    db.query.leads.findMany({
+      where: and(eq(schema.leads.clinicId, clinicId), eq(schema.leads.status, "NEW")),
+      orderBy: desc(schema.leads.createdAt),
+      limit: 8,
+    }),
+    db.query.waitlist.findMany({
+      where: and(eq(schema.waitlist.clinicId, clinicId), inArray(schema.waitlist.status, ["WAITING", "NOTIFIED"])),
+      with: { patient: true, service: true },
+      orderBy: asc(schema.waitlist.createdAt),
+      limit: 8,
+    }),
+    getAvailability({ clinicId, date: todayIso }).catch(() => []),
   ]);
+
+  const seenTimes = new Set<string>();
+  const openTimesToday = [...rawSlots]
+    .sort((a, b) => a.startAt.localeCompare(b.startAt))
+    .filter((s) => {
+      const dt = DateTime.fromISO(s.startAt).setZone(clinic.timezone);
+      if (dt.toISODate() !== todayIso || dt.toMillis() < now.getTime()) return false;
+      if (seenTimes.has(s.startAt)) return false;
+      seenTimes.add(s.startAt);
+      return true;
+    })
+    .slice(0, 12);
+
   res.json({
-    clinic: { id: clinic.id, name: clinic.name, aiPhoneNumber: clinic.aiPhoneNumber, aiEnabled: clinic.aiEnabled, timezone: clinic.timezone, setupCompletedAt: clinic.setupCompletedAt }, plan: planView(clinic), today, upcoming: upcoming.map(apptView), recentCalls: recentCalls.map(callSummaryView), openLeads: Number(openLeads), last7,
+    clinic: { id: clinic.id, name: clinic.name, aiPhoneNumber: clinic.aiPhoneNumber, aiEnabled: clinic.aiEnabled, timezone: clinic.timezone, setupCompletedAt: clinic.setupCompletedAt },
+    plan: planView(clinic),
+    today,
+    upcoming: upcoming.map(apptView),
+    recentCalls: recentCalls.map(callSummaryView),
+    openLeads: Number(openLeads),
+    last7,
     crm: { openPipeline: crm.pipeline, tasksDue: tasks.due, tasksOverdue: tasks.overdue },
+    todayQueue: todayQueue.map(apptView),
+    tomorrowUnconfirmed: tomorrowUnconfirmed.map(apptView),
+    urgentCalls: urgentCalls.map((c) => ({ ...callSummaryView(c), summary: decrypt(c.summaryEnc) })),
+    newLeadsList: newLeadsList.map((l) => ({
+      id: l.id, name: l.name, phone: l.phone, interest: l.interest, source: l.source, createdAt: l.createdAt,
+    })),
+    waitlistItems: waitlistRows.map((w) => ({
+      id: w.id,
+      patientId: w.patientId,
+      patient: w.patient ? patientView(w.patient) : null,
+      serviceId: w.serviceId,
+      serviceName: w.service?.name ?? null,
+      preferredDate: w.preferredDate,
+      notes: w.notes,
+      status: w.status,
+    })),
+    openTimesToday,
   });
 }));
 
