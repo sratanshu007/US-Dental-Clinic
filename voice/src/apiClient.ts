@@ -24,6 +24,8 @@ export interface Session {
   openSlots?: Array<{ startAt: string; when: string; provider: string | null }>;
   patient: Record<string, any> | null;
   callerHint?: CallerHint | null;
+  /** Inbound: this number has an upcoming visit on file (yes/no only, no details until verify_caller). */
+  callerHasUpcoming?: boolean;
   missedAppointment?: Record<string, any> | null;
   features?: Record<string, boolean>;
 }

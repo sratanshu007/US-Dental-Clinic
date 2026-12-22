@@ -21,8 +21,9 @@ import * as plivo from "./plivo";
 import { buildPrompt, openingLine } from "./prompts";
 import { DeepgramStt } from "./stt";
 import { API_TOOLS, toolsFor, type ToolName } from "./tools";
+import { MulawConditioner } from "./audio";
 import { Recorder } from "./recorder";
-import { cachedAudio, FILLERS, speak, STILL_HERE, THINKING, TROUBLE, TtsStream } from "./tts";
+import { cachedAudio, cleanSpeechText, FILLERS, speakAhead, STILL_HERE, THINKING, TROUBLE, TtsStream } from "./tts";
 
 export interface CallInfo {
   direction: "INBOUND" | "OUTBOUND";
@@ -36,13 +37,23 @@ export interface CallInfo {
 /** token -> staff number, read by /plivo/transfer-xml (short-lived) */
 export const TRANSFER_TARGETS = new Map<string, { number: string; callerId?: string; at: number }>();
 
+/** True when the AI clearly ended with a farewell and the caller had signaled they were done. */
+export function shouldAutoHangup(aiText: string, callerText: string): boolean {
+  const cleanedTail = cleanSpeechText(aiText).trim().replace(/[.!?"'\s\u{1F300}-\u{1FAFF}]+$/gu, "");
+  const aiSaidBye = /\b(goodbye|bye|have a (great|good|wonderful) (day|evening|weekend)|take care)$/i.test(cleanedTail);
+  const userDone = /\b(no(thing else)?|that'?s (it|all)|all set|i'?m good|bye|goodbye|thank(s| you)|don'?t need)\b/i.test(callerText);
+  return aiSaidBye && userDone;
+}
+
 const MAX_TOOL_ROUNDS = 6;
-const words = (s: string) => s.split(/\s+/).filter(Boolean).length;
+// Exclude pure hesitation sounds ("uh", "um") when checking for real interim interruptions
+const HESITATION = /^(um+|uh+|er+|ah+|hm+|hmm+|mhm)$/i;
+export const nonFillerWords = (s: string) => s.trim().split(/\s+/).filter((w) => w && !HESITATION.test(w)).length;
 
 // "Listening noises" — not a real interruption while the AI is talking
 const BACKCHANNEL = /^(ok(ay)?|k|yeah|yep|yes|uh[- ]?huh|mm[- ]?hmm|mhm|hmm|right|sure|alright|all right|got it|cool|great|i see|oh|ah|aha)[.!,]?$/i;
-// Sounds like they're not done yet
-const INCOMPLETE = /(\b(and|but|so|or|because|um+|uh+|er+|like|my name is|it's|it is|i'm|i am|i want|i'd like|i need|the|a|to|for|at|on|with|is)|,)\s*$/i;
+// Sounds like they're not done yet ("uh my...", "my name is...", "hold on...")
+export const INCOMPLETE = /(\b(and|but|so|or|because|um+|uh+|er+|ah+|like|well|wait|hold on|hang on|let me|my|my name is|first name|last name|date of birth|born|it's|it is|i'm|i am|i want|i'd like|i need|the|a|an|to|for|at|on|with|in|of|is|was)|,)\s*$/i;
 
 export class CallSession {
   private session!: Session;
@@ -51,8 +62,10 @@ export class CallSession {
   private tts = new TtsStream();
   private sttAttempts = 0;
   private sttTimer: NodeJS.Timeout | null = null;
+  private ttsFlushTimer: NodeJS.Timeout | null = null;
   private sttLang?: string;
-  private voice = config.deepgram.voice; // switched to the English/Spanish voice for Spanish-enabled clinics
+  private voice = config.tts.voice; // switched to the English/Spanish voice for Spanish-enabled clinics
+  private audioCond = new MulawConditioner();
   private started = Date.now();
   private userBuf = "";
   private commitTimer: NodeJS.Timeout | null = null;
@@ -99,7 +112,7 @@ export class CallSession {
   private attachStt(stt: DeepgramStt): void {
     stt.on("interim", (text) => {
       this.cancelPendingCommit(); // still talking
-      if (this.isAiTalking() && words(text) >= 2 && !BACKCHANNEL.test(text.trim())) this.interrupt();
+      if (this.isAiTalking() && nonFillerWords(text) >= 2 && !BACKCHANNEL.test(text.trim())) this.interrupt();
     });
     stt.on("final", (text, speechFinal) => {
       if (text) {
@@ -107,10 +120,15 @@ export class CallSession {
         const t = text.trim();
         // P1-5: don't swallow "yes/yeah/sure" when the AI just asked a question
         if (this.isAiTalking() && !this.userBuf && !this.lastAiEndedWithQuestion && BACKCHANNEL.test(t)) return;
-        if (this.isAiTalking()) this.interrupt();
+        // A lone "okay" after the caller already cut in just joins their turn; it isn't a second barge-in
+        if (this.isAiTalking() && !(this.userBuf && BACKCHANNEL.test(t))) this.interrupt();
         this.userBuf = `${this.userBuf} ${t}`.trim();
       }
       if (speechFinal) this.scheduleCommit();
+      else if (text && /[.?!]$/.test(text.trim()) && !INCOMPLETE.test(this.userBuf)) {
+        // Fallback commit when a sentence clearly finished but speech_final wasn't emitted yet
+        this.scheduleCommit(config.deepgram.endpointingMs + 250);
+      }
     });
     stt.on("utteranceEnd", () => this.commitUserTurn());
     stt.on("error", (e) => {
@@ -128,8 +146,11 @@ export class CallSession {
     if (this.sttAttempts >= 3) {
       log.error("stt reconnect exhausted", { callId: this.callId });
       this.q.responseFailures++;
-      if (this.session) {
-        this.speakFallback(TROUBLE, () => void this.transferAfterSpeech(this.session.clinic.transferNumber ?? null));
+      if (this.session?.clinic.transferNumber) {
+        const num = String(this.session.clinic.transferNumber);
+        this.speakFallback(TROUBLE, () => void this.transferAfterSpeech(num));
+      } else if (this.session) {
+        this.speakFallback(TROUBLE, () => void this.hangup());
       } else {
         void this.hangup();
       }
@@ -191,7 +212,7 @@ export class CallSession {
     log.info("call started", { callId: this.session.callId, purpose: this.session.purpose, direction: this.info.direction });
     if (this.session.clinic.spanish) {
       // Spanish clinic (Pro): transcribe English + Spanish, and speak with a voice that handles both.
-      this.voice = config.deepgram.spanishVoice;
+      this.voice = config.tts.spanishVoice;
       this.swapTts(this.voice);
       if (config.deepgram.language !== "multi") {
         this.sttLang = "multi";
@@ -267,15 +288,17 @@ export class CallSession {
       if (ms > config.quality.slowReplyMs) this.q.slowReplies++;
       log.info("reply latency", { ms, callId: this.session?.callId });
     }
-    this.bytesQueued += chunk.length;
-    this.recorder.addAi(chunk);
+    const audio = config.tts.audioConditioning ? this.audioCond.process(chunk) : chunk;
+    this.bytesQueued += audio.length;
+    this.recorder.addAi(audio);
     this.speaking = true;
-    this.sendPlivo({ event: "playAudio", media: { contentType: "audio/x-mulaw", sampleRate: 8000, payload: chunk.toString("base64") } });
+    this.sendPlivo({ event: "playAudio", media: { contentType: "audio/x-mulaw", sampleRate: 8000, payload: audio.toString("base64") } });
   }
 
   private clearAudio() {
     this.sendPlivo({ event: "clearAudio", streamId: this.streamId });
     this.recorder.clear();
+    this.audioCond.reset();
     this.speaking = false;
     this.bytesQueued = 0;
     if (this.pendingCheckpoint) { clearTimeout(this.pendingCheckpoint.timer); this.pendingCheckpoint.resolve(); }
@@ -311,11 +334,13 @@ export class CallSession {
   }
 
   /** End of speech: answer now, unless they sound mid-sentence — then give them a moment. */
-  private scheduleCommit() {
+  private scheduleCommit(delayMs?: number) {
     this.cancelPendingCommit();
     if (!this.userBuf) return;
     if (INCOMPLETE.test(this.userBuf)) {
       this.commitTimer = setTimeout(() => this.commitUserTurn(), config.deepgram.incompleteWaitMs);
+    } else if (delayMs && delayMs > 0) {
+      this.commitTimer = setTimeout(() => this.commitUserTurn(), delayMs);
     } else {
       this.commitUserTurn();
     }
@@ -351,6 +376,7 @@ export class CallSession {
   /** Barge-in: stop generating and clear what Plivo hasn't played yet. */
   private interrupt() {
     if (this.endRequested || this.transferring) return; // let the goodbye / transfer line finish
+    if (this.ttsFlushTimer) { clearTimeout(this.ttsFlushTimer); this.ttsFlushTimer = null; }
     if (this.toolRunning) { this.tts.clear(); this.clearAudio(); return; } // stop the filler, keep the lookup going
     if (!this.abort && !this.speaking) return;
     // P1-6: push partial assistant text synchronously BEFORE commitUserTurn appends the new user message
@@ -407,19 +433,39 @@ export class CallSession {
     this.responding = run;
   }
 
-  /** Speak one sentence: streaming socket when available, HTTPS otherwise. Sentences play in order. */
-  private queueSpeech(sentence: string, signal: AbortSignal, spoken: string[]) {
-    spoken.push(sentence);
+  private flushTts() {
+    if (this.ttsFlushTimer) { clearTimeout(this.ttsFlushTimer); this.ttsFlushTimer = null; }
+    if (this.tts.unavailable) return;
+    const p = this.tts.flush();
+    this.ttsChain = this.ttsChain.then(() => p).catch((e) => log.warn("tts flush error", { err: (e as Error).message }));
+  }
+
+  /** Speak one sentence: streaming socket when available, HTTPS speak-ahead otherwise. Sentences play in order. */
+  private queueSpeech(sentence: string, signal: AbortSignal, spoken: string[], deferFlush = false) {
+    const clean = cleanSpeechText(sentence).trim();
+    if (!clean) return;
+    spoken.push(clean);
     if (!this.tts.unavailable) {
-      // The socket keeps order itself; send right away so synthesis overlaps generation
-      const p = this.tts.say(sentence);
-      this.ttsChain = this.ttsChain.then(() => p);
+      // Streaming Deepgram socket: batch fast back-to-back sentences into one breath when streaming
+      if (deferFlush) {
+        this.tts.speakChunk(clean);
+        if (this.ttsFlushTimer) clearTimeout(this.ttsFlushTimer);
+        this.ttsFlushTimer = setTimeout(() => this.flushTts(), 180);
+        this.ttsFlushTimer.unref();
+      } else {
+        if (this.ttsFlushTimer) { clearTimeout(this.ttsFlushTimer); this.ttsFlushTimer = null; }
+        const p = this.tts.say(clean);
+        this.ttsChain = this.ttsChain.then(() => p).catch((e) => log.warn("tts say error", { err: (e as Error).message }));
+      }
       return;
     }
+    // HTTPS voices (Rime, Azure, or Deepgram when its socket is down): start synthesis now so it overlaps the
+    // previous sentence's playback, then play in order.
+    const ahead = speakAhead(clean, signal, this.voice);
     this.ttsChain = this.ttsChain.then(async () => {
       if (signal.aborted) return;
       try {
-        for await (const chunk of speak(sentence, signal, this.voice)) {
+        for await (const chunk of ahead) {
           if (signal.aborted) return;
           this.playAudio(chunk);
         }
@@ -455,11 +501,12 @@ export class CallSession {
       let finishReason: string | undefined;
       try {
         for await (const ev of chatStream(this.messages, tools, signal, nextMaxTokens)) {
-          if (ev.type === "text") for (const s of splitter.push(ev.delta)) this.queueSpeech(s, signal, spoken);
+          if (ev.type === "text") for (const s of splitter.push(ev.delta)) this.queueSpeech(s, signal, spoken, true);
           else { calls = ev.toolCalls; fullText = ev.text; finishReason = ev.finishReason; }
         }
       } catch (e) {
         this.activeSpoken = [];
+        if (this.ttsFlushTimer) { clearTimeout(this.ttsFlushTimer); this.ttsFlushTimer = null; }
         if (signal.aborted) {
           return;
         }
@@ -473,7 +520,8 @@ export class CallSession {
         continue;
       }
       const tail = finishReason === "length" && !calls.length ? null : splitter.flush();
-      if (tail) this.queueSpeech(tail, signal, spoken);
+      if (tail) this.queueSpeech(tail, signal, spoken, false);
+      else this.flushTts();
       if (signal.aborted) return;
 
       this.messages.push({ role: "assistant", content: fullText || null, ...(calls.length ? { tool_calls: calls } : {}) });
@@ -489,9 +537,7 @@ export class CallSession {
         this.lastAiEndedWithQuestion = fullText.trim().endsWith("?");
         const lastUser = [...this.messages].reverse().find((m) => m.role === "user");
         const userText = typeof lastUser?.content === "string" ? lastUser.content : "";
-        const aiSaidBye = /\b(goodbye|bye|have a (great|good|wonderful) (day|evening|weekend)|take care)[.!]?\s*$/i.test(fullText.trim());
-        const userDone = /\b(no(thing else)?|that'?s (it|all)|all set|i'?m good|bye|goodbye|thank(s| you)|don'?t need)\b/i.test(userText);
-        if (aiSaidBye && userDone) this.endRequested = true;
+        if (shouldAutoHangup(fullText, userText)) this.endRequested = true;
         break;
       }
       this.lastAiEndedWithQuestion = false;
@@ -612,6 +658,7 @@ export class CallSession {
     if (this.finished) return;
     this.finished = true;
     this.cancelPendingCommit();
+    if (this.ttsFlushTimer) { clearTimeout(this.ttsFlushTimer); this.ttsFlushTimer = null; }
     if (this.sttTimer) { clearTimeout(this.sttTimer); this.sttTimer = null; }
     if (this.maxTimer) clearTimeout(this.maxTimer);
     if (this.thinkTimer) clearTimeout(this.thinkTimer);

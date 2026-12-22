@@ -6,19 +6,9 @@
 // time and played in order, so each AI chunk is placed where it will actually be heard: right
 // after the previous one, or "now" if the line was quiet. On barge-in the unplayed tail is dropped.
 
-const RATE = 8000; // samples per second, mu-law = 1 byte per sample
+import { softMixPcm16, ULAW_TABLE } from "./audio";
 
-/** G.711 mu-law byte -> 16-bit linear sample. */
-function ulawToPcm(u: number): number {
-  u = ~u & 0xff;
-  const sign = u & 0x80;
-  const exponent = (u >> 4) & 0x07;
-  const mantissa = u & 0x0f;
-  let sample = ((mantissa << 3) + 0x84) << exponent;
-  sample -= 0x84;
-  return sign ? -sample : sample;
-}
-const ULAW_TABLE = Int16Array.from({ length: 256 }, (_, i) => ulawToPcm(i));
+const RATE = 8000; // samples per second, mu-law = 1 byte per sample
 
 export class Recorder {
   private readonly startedAt = Date.now();
@@ -92,7 +82,7 @@ export class Recorder {
     for (let i = 0; i < n; i++) {
       const a = i < this.callerLen ? ULAW_TABLE[callerAll[i]] : 0;
       const b = i < this.aiLen ? ULAW_TABLE[this.ai[i]] : 0;
-      out.writeInt16LE(Math.max(-32768, Math.min(32767, a + b)), 44 + i * 2);
+      out.writeInt16LE(softMixPcm16(a, b), 44 + i * 2);
     }
     return out;
   }

@@ -28,6 +28,7 @@ export const TOOLS = {
     dateOfBirth: str("New patients: date of birth as YYYY-MM-DD."),
     insurance: str("New patients, optional: insurance carrier and the member's name as said, e.g. 'Delta Dental, member Jane Doe'. Never ask for member ID or SSN."),
     callbackPhone: str("Only if caller ID is unavailable: their 10 digit phone number."),
+    additionalVisit: { type: "boolean", description: "Only after book_appointment said duplicate and the caller clearly wants a second, separate visit." },
   }, ["startAt", "firstName"]),
   verify_caller: def("verify_caller",
     "Identity check. ONLY required when the caller wants to look up, confirm, change, or cancel an existing appointment — never call this for new bookings or slot availability. Collect first name and date of birth (YYYY-MM-DD) only when verifying an existing appointment.",

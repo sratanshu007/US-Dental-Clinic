@@ -131,7 +131,8 @@ test("P1-2 & P1-9: SentenceSplitter preserves abbreviations/decimals and toSpeec
   assert.equal(out.length, 2);
   assert.equal(out[0], "See you at 9 a.m. in the morning with Dr. Patel at No. 5 Main Street.");
   assert.equal(out[1], "Your copay is 99.50 dollars.");
-  assert.equal(toSpeech("9:00 AM and 2:30 p.m."), "9 A M and 2 30 P M");
+  assert.equal(toSpeech("9:00 AM and 2:30 p.m."), "9 A M and 2 30 P M.");
+  assert.equal(toSpeech("At 9:30 a.m. tomorrow"), "At 9 30 A M tomorrow");
 });
 
 test("C-7: outbound calls include verify_caller tool", async () => {
@@ -243,4 +244,41 @@ test("booking-only Name/DOB rule and returning-caller greeting (Option B)", asyn
     services: [], providers: [], clinic: { ...baseClinic },
   };
   assert.doesNotMatch(openingLine(outRecall), /Sarah/);
+});
+
+test("shouldAutoHangup handles markdown formatting, cleanSpeechText, duplicate guard prompt, and xAI prod block", async () => {
+  const { shouldAutoHangup } = await import("../src/call");
+  const { cleanSpeechText } = await import("../src/tts");
+  const { buildPrompt } = await import("../src/prompts");
+  const { config, enforceVoiceProductionSecurity } = await import("../src/config");
+
+  assert.equal(cleanSpeechText("*Goodbye!* Check _this_ `slot`"), "Goodbye! Check this slot");
+  assert.equal(shouldAutoHangup("*Goodbye!*", "Nothing else, thank you"), true);
+  assert.equal(shouldAutoHangup("Have a great day! *", "No, I'm good"), true);
+  assert.equal(shouldAutoHangup("See you Thursday!", "Thursday works"), false);
+
+  const p = buildPrompt({
+    callId: "c-dup", purpose: "RECEPTION", patient: null, callerHasUpcoming: true, services: [], providers: [],
+    clinic: { name: "Smile Studio", businessHours: {}, nowLocal: "Monday", todayISO: "2026-12-07" },
+  } as any);
+  assert.match(p, /already has an upcoming appointment on file/);
+  assert.match(p, /additionalVisit true/);
+  assert.match(p, /Offer at most two times at once/);
+
+  const prevUrl = config.publicUrl;
+  const prevProv = config.llm.provider;
+  const prevBase = config.llm.baseUrl;
+  const prevDemo = config.demoMode;
+  try {
+    config.publicUrl = "https://voice.example.com";
+    config.llm.provider = "xai";
+    config.llm.baseUrl = "https://api.x.ai/v1";
+    config.demoMode = false;
+    assert.throws(() => enforceVoiceProductionSecurity(), /xAI has no BAA/);
+  } finally {
+    config.publicUrl = prevUrl;
+    config.llm.provider = prevProv;
+    config.llm.baseUrl = prevBase;
+    config.demoMode = prevDemo;
+  }
 });

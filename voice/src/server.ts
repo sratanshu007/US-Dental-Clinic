@@ -146,6 +146,8 @@ app.all("/plivo/outbound-answer", rateLimit(120), (req, res) => {
 app.post("/plivo/hangup", rateLimit(120), async (req, res) => {
   if (!verified(req)) return void res.status(401).send("Bad signature");
   const p = params(req);
+  const callUuid = str(p.CallUUID);
+  if (callUuid) PENDING.delete(callUuid);
   const taskId = str(p.task);
   if (taskId && !CONNECTED_TASKS.has(taskId)) {
     const status = str(p.CallStatus);
@@ -198,12 +200,13 @@ app.get("/ready", async (_req, res) => {
   const checks = {
     not_draining: !draining,
     deepgram_key: !!config.deepgram.apiKey,
+    tts_key: config.tts.provider === "rime" ? !!config.tts.rime.apiKey : config.tts.provider === "azure" ? !!config.tts.azure.key : !!config.deepgram.apiKey,
     llm_key: !!config.llm.apiKey,
     plivo_keys: !!(config.plivo.authId && config.plivo.authToken),
     api: await api.apiReady(),
   };
   const ok = Object.values(checks).every(Boolean);
-  res.status(ok ? 200 : 503).json({ ok, activeCalls: ACTIVE.size, ...checks });
+  res.status(ok ? 200 : 503).json({ ok, activeCalls: ACTIVE.size, ttsProvider: config.tts.provider, ...checks });
 });
 
 app.use((_req, res) => res.status(404).send("Not found"));
