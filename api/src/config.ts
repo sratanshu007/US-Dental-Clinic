@@ -22,12 +22,17 @@ export const config = {
   // Account lockout after repeated wrong passwords
   maxFailedLogins: Number(process.env.MAX_FAILED_LOGINS ?? 5),
   lockoutMinutes: Number(process.env.LOCKOUT_MINUTES ?? 15),
+  // Fake/duplicate booking guard for AI phone bookings (per caller number, per clinic)
+  booking: {
+    maxUpcomingPerPhone: Number(process.env.MAX_UPCOMING_PER_PHONE ?? 3),
+    maxBookingsPer30Days: Number(process.env.MAX_BOOKINGS_PER_30_DAYS ?? 4),
+  },
   corsOrigins: (process.env.CORS_ORIGINS ?? "http://localhost:3000").split(",").map((s) => s.trim()),
-  publicApiUrl: process.env.PUBLIC_API_URL ?? "http://localhost:4000",
+  publicApiUrl: (process.env.PUBLIC_API_URL ?? "http://localhost:4000").replace(/\/$/, ""),
   // Public base URL for secure patient links in texts, e.g. https://dd-care.com (proxied to this API).
   // Use your own short domain — carriers often block public link shorteners.
   patientLinkBase: (process.env.PATIENT_LINK_BASE ?? process.env.PUBLIC_API_URL ?? "http://localhost:4000").replace(/\/$/, ""),
-  voiceAgentUrl: process.env.VOICE_AGENT_URL ?? "http://localhost:7860",
+  voiceAgentUrl: (process.env.VOICE_AGENT_URL ?? "http://localhost:7860").replace(/\/$/, ""),
   plivo: {
     authId: process.env.PLIVO_AUTH_ID ?? "",
     authToken: process.env.PLIVO_AUTH_TOKEN ?? "",
@@ -47,6 +52,8 @@ export const config = {
     webhookSecret: process.env.NEXHEALTH_WEBHOOK_SECRET || process.env.NEX_WEBHOOK_SECRET || "",
     webhookEndpointId: process.env.NEXHEALTH_WEBHOOK_ENDPOINT_ID || process.env.NEX_WEBHOOK_ENDPOINT_ID || "",
     callTimeoutMs: Number(process.env.NEXHEALTH_CALL_TIMEOUT_MS ?? 5000),
+    fallbackEmail: (process.env.NEXHEALTH_FALLBACK_EMAIL ?? "").trim(),
+    fallbackEmailDomain: (process.env.NEXHEALTH_FALLBACK_EMAIL_DOMAIN ?? "noemail.example.com").trim(),
   },
   // Razorpay Subscriptions (for Indian businesses billing US clinics in USD; settles in INR).
   // Create one monthly plan per tier in the Razorpay dashboard (currency USD) and paste the plan IDs here.

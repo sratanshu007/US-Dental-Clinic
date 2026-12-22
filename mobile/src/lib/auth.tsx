@@ -35,10 +35,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     loadSession().then(async (u) => {
       if (u) {
         try {
-          // Validate the stored session (refreshes the token if needed)
+          // Validate the stored session and populate clinic timezone before tabs render
           await api("/auth/me");
+          await afterSignIn();
           setUser(u);
-          afterSignIn();
         } catch {
           await clearSession();
         }
@@ -60,8 +60,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signIn = useCallback(async (t: { accessToken: string; refreshToken: string; user: User }) => {
     await saveSession(t);
+    await afterSignIn();
     setUser(t.user);
-    afterSignIn();
   }, [afterSignIn]);
 
   const signOut = useCallback(async () => {

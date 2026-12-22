@@ -5,9 +5,11 @@ import express, { Router } from "express";
 import { and, asc, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { DateTime } from "luxon";
 import { z } from "zod";
+import { config } from "../config";
 import { db, schema } from "../db";
 import type { Patient } from "../db/schema";
 import { audit } from "../lib/audit";
+import { evaluateBookingRules } from "../lib/bookingGuard";
 import { encrypt } from "../lib/crypto";
 import { dobHash, hashesEqual, MAX_VERIFY_ATTEMPTS, normalizeDob, phoneHash, sameName, VERIFY_LOCK_MINUTES } from "../lib/identity";
 import { alert } from "../lib/alerts";
@@ -165,6 +167,7 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
       ? resolveInboundCallerHint(clinic.id, b.from, call.id).catch(() => null)
       : Promise.resolve(null),
   ]);
+  const callerHasUpcoming = b.direction === "INBOUND" ? await phoneHasUpcoming(clinic.id, b.from).catch(() => false) : false;
   // Prioritize today's live dashboard/open slots first; only include future days if today has fewer than 6 openings
   const seenStart = new Set(todaySlots.slice(0, 6).map((s) => s.startAt));
   const openSlots = [...todaySlots.slice(0, 6)];
@@ -213,10 +216,45 @@ internalRouter.post("/calls/start", ah(async (req, res) => {
       }
       : null,
     callerHint,
+    callerHasUpcoming,
     missedAppointment,
     features: f,
   });
 }));
+
+async function bookingGuard(clinicId: string, phone: string, patientId: string | null) {
+  const now = new Date();
+  const people = await db.query.patients.findMany({ where: and(eq(schema.patients.clinicId, clinicId), eq(schema.patients.phone, phone)), columns: { id: true } });
+  const ids = people.map((p) => p.id);
+  if (!ids.length) return { upcomingForPhone: 0, upcomingForPatient: 0 };
+  const rows = await db.query.appointments.findMany({
+    where: and(eq(schema.appointments.clinicId, clinicId), inArray(schema.appointments.patientId, ids)),
+    columns: { patientId: true, startAt: true, status: true },
+  });
+  const upcoming = rows.filter((r) => r.startAt > now && (r.status === "BOOKED" || r.status === "CONFIRMED"));
+  return {
+    upcomingForPhone: upcoming.length,
+    upcomingForPatient: patientId ? upcoming.filter((r) => r.patientId === patientId).length : 0,
+  };
+}
+
+/** True when this phone number already has an upcoming visit on file (boolean only, zero PHI leaked). */
+async function phoneHasUpcoming(clinicId: string, rawFrom: string) {
+  const phone = normalizeUsPhone(rawFrom);
+  if (!phone) return false;
+  const people = await db.query.patients.findMany({ where: and(eq(schema.patients.clinicId, clinicId), eq(schema.patients.phone, phone)), columns: { id: true } });
+  if (!people.length) return false;
+  const a = await db.query.appointments.findFirst({
+    where: and(
+      eq(schema.appointments.clinicId, clinicId),
+      inArray(schema.appointments.patientId, people.map((p) => p.id)),
+      gte(schema.appointments.startAt, new Date()),
+      inArray(schema.appointments.status, ["BOOKED", "CONFIRMED"]),
+    ),
+    columns: { id: true },
+  });
+  return !!a;
+}
 
 /** The phone number whose appointments this call may manage. */
 async function callContext(callId: string) {
@@ -409,6 +447,7 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         startAt: z.string(),
         firstName: z.string().min(1),
         lastName: z.string().optional(),
+        email: z.string().email().optional(),
         serviceId: z.string().optional(),
         providerId: z.string().optional(),
         reason: z.string().max(200).optional(),
@@ -417,6 +456,7 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
         dateOfBirth: z.string().max(40).optional(),
         insurance: z.string().max(200).optional(),
         callbackPhone: z.string().optional(),
+        additionalVisit: z.boolean().optional(),
       }).parse(args);
       const bookPhone = phone ?? normalizeUsPhone(a.callbackPhone);
       if (a.dateOfBirth && !normalizeDob(a.dateOfBirth)) {
@@ -435,12 +475,36 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
       }
       const onFile = lookup.kind === "match" ? lookup.patient : null;
       const mayEdit = !onFile || call.verifiedPatientId === onFile.id;
+      // Prevent duplicate same-number re-bookings and cap total active visits per phone
+      const counts = await bookingGuard(clinic.id, bookPhone, onFile?.id ?? null);
+      const guard = evaluateBookingRules({
+        upcomingForPatient: counts.upcomingForPatient,
+        upcomingForPhone: counts.upcomingForPhone,
+        maxUpcomingPerPhone: config.booking.maxUpcomingPerPhone,
+        additionalVisit: a.additionalVisit,
+      });
+      if (!guard.ok) {
+        if (guard.reason === "duplicate") {
+          return res.json({
+            ok: false,
+            duplicate: true,
+            error: "This person already has an upcoming visit. Don't share any details. Ask: would they like to reschedule that visit (then verify_caller and use reschedule_appointment), or do they need a second, separate visit? Only if they clearly want a second visit, call book_appointment again with additionalVisit true.",
+          });
+        }
+        await setOutcome(call.id, "BOOKING_LIMIT");
+        return res.json({
+          ok: false,
+          limit: true,
+          error: "This number already has the most upcoming visits we can book by phone. Offer to reschedule an existing one (verify_caller first), or save_inquiry so the team calls back.",
+        });
+      }
       try {
         const offered = takeOfferedSlot(call.id, a.startAt);
         const { appointment: appt, patientId, patientCreated, pendingSync, fallbackRequest, smsSent } = await bookAppointment({
           clinicId: clinic.id, patientId: onFile?.id, patientPhone: bookPhone,
           firstName: mayEdit || !onFile?.firstName ? a.firstName : undefined,
           lastName: mayEdit || !onFile?.lastName ? a.lastName : undefined,
+          email: mayEdit ? a.email : undefined,
           startAt: a.startAt,
           endAt: offered?.endAt,
           serviceId: a.serviceId,
@@ -638,6 +702,9 @@ internalRouter.post("/tools/:name", ah(async (req, res) => {
     case "reschedule_appointment": {
       const a = z.object({ appointmentId: z.string(), newStartAt: z.string() }).parse(args);
       const old = await ownedAppointment(call, clinic.id, phone, a.appointmentId);
+      if (["CANCELLED", "RESCHEDULED"].includes(old.status)) {
+        return res.json({ ok: false, error: "That appointment is no longer active. Check upcoming visits with find_my_appointments or book a new time." });
+      }
       try {
         const offered = takeOfferedSlot(call.id, a.newStartAt);
         const { appointment: appt, pendingSync, fallbackRequest } = await bookAppointment({

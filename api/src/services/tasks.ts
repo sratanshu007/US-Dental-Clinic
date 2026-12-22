@@ -6,6 +6,14 @@ import { notifyClinic } from "./notify";
 export type OutboundTask = typeof schema.outboundTasks.$inferSelect;
 export type TaskStatus = "PENDING" | "IN_PROGRESS" | "DONE" | "FAILED" | "CANCELLED";
 
+/** Cancel pending outbound tasks tied to an appointment (e.g. on cancellation or reschedule). */
+export async function cancelOpenTasks(appointmentId: string, tx: Pick<typeof db, "update"> = db) {
+  await tx
+    .update(schema.outboundTasks)
+    .set({ status: "CANCELLED" })
+    .where(and(eq(schema.outboundTasks.appointmentId, appointmentId), inArray(schema.outboundTasks.status, ["PENDING"])));
+}
+
 export async function transitionTask(
   id: string,
   from: TaskStatus[],

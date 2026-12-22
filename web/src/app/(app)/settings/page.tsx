@@ -515,12 +515,14 @@ function PracticeSoftware({ providers, services }: { providers: any[]; services:
             </div>
           )}
 
-          <div className="row" style={{ marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
-            <button type="button" onClick={loadInstitutions} disabled={!data.nexhealthConfigured}>Load institutions from NexHealth portal</button>
-            {isSuperAdmin && !data.webhookEndpointConfigured && (
-              <button type="button" onClick={registerWebhook} disabled={!data.nexhealthConfigured}>Register webhook endpoint</button>
-            )}
-          </div>
+          {isSuperAdmin && (
+            <div className="row" style={{ marginBottom: 10, gap: 8, flexWrap: "wrap" }}>
+              <button type="button" onClick={loadInstitutions} disabled={!data.nexhealthConfigured}>Load institutions from NexHealth portal</button>
+              {!data.webhookEndpointConfigured && (
+                <button type="button" onClick={registerWebhook} disabled={!data.nexhealthConfigured}>Register webhook endpoint</button>
+              )}
+            </div>
+          )}
 
           {regInfo && (
             <div className="ok" style={{ marginBottom: 12 }}>

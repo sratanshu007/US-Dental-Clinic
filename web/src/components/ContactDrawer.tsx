@@ -52,7 +52,7 @@ export default function ContactDrawer({ id, owners, onClose, onChanged }: { id: 
                 <button className="small" onClick={onClose}>✕</button>
               </div>
               <div className="row" style={{ marginTop: 12 }}>
-                <a className="btn primary small" href={`tel:${c.phone}`} onClick={() => api(`/api/crm/leads/${id}/activities`, { body: { type: "CALL", text: "Called the patient." } }).then(() => { reload(); onChanged(); })}>📞 Call {fmtPhone(c.phone)}</a>
+                <a className="btn primary small" href={`tel:${c.phone}`} onClick={() => api(`/api/crm/leads/${id}/activities`, { body: { type: "CALL", text: "Called the patient." } }).then(() => { reload(); onChanged(); }).catch((e) => setErr(e.message))}>📞 Call {fmtPhone(c.phone)}</a>
                 <button className="small" onClick={() => run(() => api(`/api/crm/leads/${id}/activities`, { body: { type: "SMS", text: "Sent a text message." } }))}>💬 Log text</button>
                 <a className="btn small" href={`/appointments?new=1`}>📅 Book appointment</a>
               </div>
@@ -75,7 +75,7 @@ export default function ContactDrawer({ id, owners, onClose, onChanged }: { id: 
                 <div className="row" style={{ gap: 4 }}>
                   {c.tags.map((t: string) => <span key={t} className="tag">{t} <button className="link small" onClick={() => patch({ tags: c.tags.filter((x: string) => x !== t) })}>×</button></span>)}
                   <input placeholder="Add tag + Enter" value={tagText} style={{ width: 150, padding: "4px 8px" }} onChange={(e) => setTagText(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === "Enter" && tagText.trim()) { patch({ tags: [...new Set([...c.tags, tagText.trim()])] }); setTagText(""); } }} />
+                    onKeyDown={(e) => { if (e.key === "Enter" && tagText.trim()) { e.preventDefault(); patch({ tags: [...new Set([...c.tags, tagText.trim()])] }); setTagText(""); } }} />
                 </div>
               </div>
 

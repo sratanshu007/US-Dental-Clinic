@@ -6,6 +6,7 @@ export function securityProblems(env = process.env): string[] {
   const hex64 = /^[0-9a-f]{64}$/i;
   if (config.jwtSecret.length < 32) p.push("JWT_SECRET must be at least 32 characters (openssl rand -hex 32)");
   if (!hex64.test(config.encryptionKey)) p.push("ENCRYPTION_KEY must be 64 hex characters (openssl rand -hex 32)");
+  else if (/^([0-9a-f])\1+$/i.test(config.encryptionKey)) p.push("ENCRYPTION_KEY must not be a repeated single character");
   if (config.internalApiKey.length < 32) p.push("INTERNAL_API_KEY must be at least 32 characters");
   const secrets = [config.jwtSecret, config.encryptionKey, config.internalApiKey];
   if (new Set(secrets).size !== secrets.length) p.push("JWT_SECRET, ENCRYPTION_KEY and INTERNAL_API_KEY must all be different");

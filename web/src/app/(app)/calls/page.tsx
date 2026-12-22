@@ -6,7 +6,7 @@ import { addDays, fmtDateTime, fmtPhone, patientName, todayISO } from "@/lib/api
 import FilterBar, { useFilters } from "@/components/FilterBar";
 import { Badge, ErrorBox, Loading, useApi } from "@/components/ui";
 
-const PURPOSE: Record<string, string> = { RECEPTION: "Reception", NO_SHOW_REBOOK: "No-show rebook", FEEDBACK: "Feedback" };
+const PURPOSE: Record<string, string> = { RECEPTION: "Reception", NO_SHOW_REBOOK: "No-show rebook", FEEDBACK: "Feedback", RECALL: "Recall" };
 const OUTCOMES = ["BOOKED", "RESCHEDULED", "CANCELLED", "LEAD", "TRANSFERRED", "FEEDBACK", "INFO", "NO_ANSWER"];
 
 export default function Calls() {

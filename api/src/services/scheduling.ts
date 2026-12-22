@@ -14,6 +14,7 @@ import { queueNexhealthCancel, queuePmsPush } from "./pmsQueue";
 import { features } from "./plans";
 import { getNexAvailableSlots, isLiveNexhealthClinic, NexhealthError, pushNexhealthAppointment } from "./nexhealth";
 import { scrub } from "../lib/alerts";
+import { cancelOpenTasks } from "./tasks";
 
 /** Statuses that occupy a slot on the calendar. */
 export const ACTIVE_STATUSES = ["BOOKED", "CONFIRMED", "SHOWED"] as const;
@@ -849,12 +850,7 @@ export async function bookAppointment(input: BookInput): Promise<BookResult> {
   return { appointment: appt.created, patientId: appt.patient.id, patientCreated: appt.patientCreated, pendingSync: false, fallbackRequest: false, smsSent };
 }
 
-export async function cancelOpenTasks(appointmentId: string, tx: Pick<typeof db, "update"> = db) {
-  await tx
-    .update(schema.outboundTasks)
-    .set({ status: "CANCELLED" })
-    .where(and(eq(schema.outboundTasks.appointmentId, appointmentId), inArray(schema.outboundTasks.status, ["PENDING"])));
-}
+export { cancelOpenTasks };
 
 /** Staff (or the auto no-show job) marks what happened. Triggers follow-ups. */
 export async function setAppointmentStatus(
@@ -874,9 +870,21 @@ export async function setAppointmentStatus(
     .where(eq(schema.appointments.id, appointmentId))
     .returning();
 
-  // S-11: only cancel pending outbound tasks when an appointment is cancelled
-  if (status === "CANCELLED") await cancelOpenTasks(appointmentId);
+  // S-11: a cancelled visit stops every pending follow-up. Status changes (e.g. Came <-> No-show or Undo)
+  // cancel stale pending follow-ups so unrelated reminders keep running cleanly.
   if (status === "CANCELLED") {
+    await cancelOpenTasks(appointmentId);
+  } else if (status !== existing.status) {
+    const stale: ("FEEDBACK" | "NO_SHOW_REBOOK")[] =
+      status === "NO_SHOW" ? ["FEEDBACK"] : status === "SHOWED" ? ["NO_SHOW_REBOOK"] : ["FEEDBACK", "NO_SHOW_REBOOK"];
+    await db.update(schema.outboundTasks).set({ status: "CANCELLED", lastError: `appointment marked ${status}` })
+      .where(and(
+        eq(schema.outboundTasks.appointmentId, appointmentId),
+        eq(schema.outboundTasks.status, "PENDING"),
+        inArray(schema.outboundTasks.purpose, stale),
+      ));
+  }
+  if (status === "CANCELLED" && existing.status !== "CANCELLED") {
     queuePmsPush(clinic, appointmentId);
     queueNexhealthCancel(clinic, existing.pmsAppointmentId);
     const apptDate = DateTime.fromJSDate(appt.startAt, { zone: clinic.timezone }).toISODate();
@@ -890,13 +898,13 @@ export async function setAppointmentStatus(
   const now = DateTime.now().setZone(clinic.timezone);
   const f = features(clinic);
 
-  if (status === "NO_SHOW" && clinic.noShowFollowUp && f.noShowCalls) {
+  if (status === "NO_SHOW" && existing.status !== "NO_SHOW" && clinic.noShowFollowUp && f.noShowCalls) {
     const at = nextCallingTime(now.plus({ minutes: clinic.noShowDelayMinutes }), clinic.callingHoursStart, clinic.callingHoursEnd);
     await db.insert(schema.outboundTasks).values({
       clinicId, patientId: appt.patientId, appointmentId, purpose: "NO_SHOW_REBOOK", channel: "CALL", nextAttemptAt: at.toJSDate(),
     });
   }
-  if (status === "SHOWED") {
+  if (status === "SHOWED" && existing.status !== "SHOWED") {
     await db.update(schema.patients).set({ isNew: false, lastVisitAt: appt.startAt }).where(eq(schema.patients.id, appt.patientId));
     if (clinic.feedbackEnabled && f.feedback) {
       const at = nextCallingTime(now.plus({ minutes: clinic.feedbackDelayMinutes }), clinic.callingHoursStart, clinic.callingHoursEnd);

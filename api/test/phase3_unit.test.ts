@@ -35,6 +35,8 @@ test("N-3: sameName preserves Unicode letters and ignores punctuation/accents", 
   assert.equal(sameName("Jon", "John"), false);
 });
 
+import { evaluateBookingRules } from "../src/lib/bookingGuard";
+import { securityProblems } from "../src/lib/securityCheck";
 import { clampCallingWindow } from "../src/lib/time";
 import { resolveInboundCallerHint } from "../src/services/scheduling";
 
@@ -96,4 +98,35 @@ test("resolveInboundCallerHint handles invalid numbers, US numbers, and internat
   const intl = await resolveInboundCallerHint("c1", "+44 7911 123456", "call-1", fakeQ);
   assert.equal(queries, 3);
   assert.deepEqual(intl, { firstName: "Priya", multipleOnPhone: false });
+});
+
+test("evaluateBookingRules blocks silent duplicates and enforces per-phone upcoming limit", () => {
+  assert.deepEqual(
+    evaluateBookingRules({ upcomingForPatient: 0, upcomingForPhone: 0, maxUpcomingPerPhone: 3 }),
+    { ok: true },
+  );
+  assert.deepEqual(
+    evaluateBookingRules({ upcomingForPatient: 1, upcomingForPhone: 1, maxUpcomingPerPhone: 3 }),
+    { ok: false, reason: "duplicate" },
+  );
+  assert.deepEqual(
+    evaluateBookingRules({ upcomingForPatient: 1, upcomingForPhone: 1, maxUpcomingPerPhone: 3, additionalVisit: true }),
+    { ok: true },
+  );
+  assert.deepEqual(
+    evaluateBookingRules({ upcomingForPatient: 0, upcomingForPhone: 3, maxUpcomingPerPhone: 3 }),
+    { ok: false, reason: "limit" },
+  );
+});
+
+test("securityProblems rejects repeated single-character ENCRYPTION_KEY", async () => {
+  const { config } = await import("../src/config");
+  const prevKey = config.encryptionKey;
+  try {
+    config.encryptionKey = "0".repeat(64);
+    const problems = securityProblems({ ...process.env } as any);
+    assert.ok(problems.some((x) => /repeated single character/i.test(x)));
+  } finally {
+    config.encryptionKey = prevKey;
+  }
 });

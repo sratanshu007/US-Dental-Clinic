@@ -161,7 +161,7 @@ export function todayISO(tz?: string) {
   return new Date().toLocaleDateString("en-CA", { timeZone: tz ?? session.tz }); // YYYY-MM-DD
 }
 export function addDays(iso: string, n: number) {
-  const d = new Date(`${iso}T12:00:00`);
-  d.setDate(d.getDate() + n);
+  const d = new Date(`${iso}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
   return d.toISOString().slice(0, 10);
 }

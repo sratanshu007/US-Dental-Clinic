@@ -7,6 +7,7 @@ import { config } from "../src/config";
 import { db } from "../src/db";
 import {
   clearMemTokenCache,
+  findOrCreateNexPatient,
   getBearerToken,
   isLiveNexhealthClinic,
   listInstitutions,
@@ -18,6 +19,7 @@ import { computeNexhealthEventKey, verifyNexhealthSignature } from "../src/route
 const origFetch = globalThis.fetch;
 const origQueryTokenFindFirst = db.query.integrationTokens.findFirst;
 const origInsert = db.insert;
+const origUpdate = db.update;
 const origDelete = db.delete;
 
 before(() => {
@@ -34,6 +36,11 @@ before(() => {
       catch: () => {},
     }),
   });
+  (db as any).update = () => ({
+    set: () => ({
+      where: async () => [],
+    }),
+  });
   (db as any).delete = () => ({
     where: () => ({ catch: () => {} }),
   });
@@ -43,6 +50,7 @@ after(() => {
   globalThis.fetch = origFetch;
   (db.query.integrationTokens as any).findFirst = origQueryTokenFindFirst;
   (db as any).insert = origInsert;
+  (db as any).update = origUpdate;
   (db as any).delete = origDelete;
   clearMemTokenCache();
 });
@@ -140,4 +148,42 @@ test("computeNexhealthEventKey deduplicates identical webhook deliveries determi
   const k3 = computeNexhealthEventKey(raw, { ...payload, event: "appointment_insertion.failed" });
   assert.equal(k1, k2);
   assert.notEqual(k1, k3);
+});
+
+test("findOrCreateNexPatient retries with fallback email when NexHealth returns 400 Missing parameter patient[email]", async () => {
+  clearMemTokenCache();
+  const postBodies: any[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/authenticates")) {
+      return new Response(JSON.stringify({ code: true, data: { token: "tok-email" } }), { status: 201 });
+    }
+    if (url.includes("/patients?") && init?.method === "GET") {
+      return new Response(JSON.stringify({ code: true, data: [] }), { status: 200 });
+    }
+    if (url.includes("/patients?") && init?.method === "POST") {
+      const parsed = JSON.parse(String(init.body));
+      postBodies.push(parsed);
+      if (!parsed.patient.email) {
+        return new Response(JSON.stringify({ code: false, error: ["Missing parameter patient[email]"] }), { status: 400 });
+      }
+      return new Response(JSON.stringify({ code: true, data: { user: { id: 901 } } }), { status: 201 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+
+  const id = await findOrCreateNexPatient(
+    {
+      id: "clinic-1", pmsSubdomain: "demo_dental", pmsLocationId: "123", pmsProviderMap: { p1: "83" },
+      pmsMasterCacheJson: null, dobEnc: null,
+    } as any,
+    {
+      id: "pat_1234567890", phone: "+17712221044", firstName: "Mike", lastName: "Unknown",
+      email: null, dobEnc: null, pmsPatientId: null,
+    } as any,
+  );
+  assert.equal(id, "901");
+  assert.equal(postBodies.length, 2);
+  assert.equal(postBodies[0].patient.email, undefined);
+  assert.match(postBodies[1].patient.email, /^noemail\+7712221044@/);
 });

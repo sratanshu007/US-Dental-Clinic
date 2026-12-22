@@ -64,8 +64,13 @@ function Appointments() {
   }
 
   async function removeBlock(id: string) {
-    await api(`/api/blocks/${id}`, { method: "DELETE" });
-    await blocks.reload();
+    setError(null);
+    try {
+      await api(`/api/blocks/${id}`, { method: "DELETE" });
+      await blocks.reload();
+    } catch (e: any) {
+      setError(e.message);
+    }
   }
 
   async function addWait(e: React.FormEvent) {
@@ -99,7 +104,7 @@ function Appointments() {
     setBusyId(id);
     setError(null);
     try {
-      const r = await api<any>(`/api/integrations/pms/push/${id}`, { method: "POST" });
+      const r = await api<any>(`/api/appointments/${id}/retry-pms`, { method: "POST" });
       if (!r.ok) throw new Error(r.error || "PMS retry failed");
       await list.reload();
     } catch (e: any) {

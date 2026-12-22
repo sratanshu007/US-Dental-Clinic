@@ -7,7 +7,7 @@ import { z } from "zod";
 import { db, schema } from "../db";
 import type { BusinessHours } from "../db/schema";
 import { audit } from "../lib/audit";
-import { ah, badRequest, notFound } from "../lib/http";
+import { ah, badRequest, HttpError, notFound } from "../lib/http";
 import { normalizeUsPhone } from "../lib/phone";
 import { requireAuth, requireRole, requireAdminMfa } from "../middleware/auth";
 import { publicUser } from "./auth";
@@ -71,6 +71,10 @@ adminRouter.post("/clinics", ah(async (req, res) => {
   if (!phone) throw badRequest("Invalid AI phone number");
   if (!DateTime.now().setZone(b.timezone).isValid) throw badRequest("Invalid timezone");
   const transfer = b.transferNumber ? normalizeUsPhone(b.transferNumber) : null;
+  const dupNumber = await db.query.clinics.findFirst({ where: eq(schema.clinics.aiPhoneNumber, phone), columns: { id: true } });
+  if (dupNumber) throw new HttpError(409, "That AI phone number is already used by another clinic.");
+  const dupEmail = await db.query.users.findFirst({ where: eq(schema.users.email, b.owner.email.toLowerCase()), columns: { id: true } });
+  if (dupEmail) throw new HttpError(409, "That owner email is already registered.");
 
   const result = await db.transaction(async (tx) => {
     const [clinic] = await tx.insert(schema.clinics).values({
@@ -110,6 +114,8 @@ adminRouter.patch("/clinics/:id", ah(async (req, res) => {
   if (b.aiPhoneNumber) {
     const p = normalizeUsPhone(b.aiPhoneNumber);
     if (!p) throw badRequest("Invalid phone");
+    const dupNumber = await db.query.clinics.findFirst({ where: eq(schema.clinics.aiPhoneNumber, p), columns: { id: true } });
+    if (dupNumber && dupNumber.id !== req.params.id) throw new HttpError(409, "That AI phone number is already used by another clinic.");
     b.aiPhoneNumber = p;
   }
   const [c] = await db.update(schema.clinics).set(b).where(eq(schema.clinics.id, req.params.id)).returning();

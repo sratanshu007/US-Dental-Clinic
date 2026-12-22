@@ -141,7 +141,12 @@ test("identity check before sharing appointment details", async () => {
     callId: sBook.json.callId,
     args: { startAt: avail2.json.slots[0].startAt, firstName: "Sarah" },
   });
-  assert.equal(bExist.json.ok, true);
+  assert.equal(bExist.json.duplicate, true, JSON.stringify(bExist.json));
+  const bSecond = await internal("/tools/book_appointment", {
+    callId: sBook.json.callId,
+    args: { startAt: avail2.json.slots[0].startAt, firstName: "Sarah", additionalVisit: true },
+  });
+  assert.equal(bSecond.json.ok, true, JSON.stringify(bSecond.json));
   const afterBookFind = await internal("/tools/find_my_appointments", { callId: sBook.json.callId, args: {} });
   assert.equal(afterBookFind.json.appointments.length, 0, "booking as existing patient must not verify caller");
   const afterBookCancel = await internal("/tools/cancel_appointment", { callId: sBook.json.callId, args: { appointmentId: apptId } });

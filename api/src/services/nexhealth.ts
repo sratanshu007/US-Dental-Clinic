@@ -18,6 +18,7 @@ import { notifyClinic } from "./notify";
 import { features } from "./plans";
 import { sendSms } from "./sms";
 import { bookedText } from "./smsText";
+import { cancelOpenTasks } from "./tasks";
 
 const TOKEN_KEY = "nexhealth_bearer";
 const WEBHOOK_EP_KEY = "nexhealth_webhook_endpoint_id";
@@ -662,24 +663,37 @@ export async function findOrCreateNexPatient(clinic: Clinic, patient: Patient): 
 
   if (!matchedId) {
     const firstProv = resolveMappedProviders(clinic, null)[0];
-    const created = await nexRequest<any>("POST", "/patients", {
-      clinicId: clinic.id,
-      timeoutMs,
-      maxRetries: 1,
-      query: { subdomain: clinic.pmsSubdomain, location_id: clinic.pmsLocationId },
-      body: {
-        provider: firstProv ? { provider_id: idValue(firstProv) } : {},
-        patient: {
-          first_name: patient.firstName || "Patient",
-          last_name: patient.lastName || "Unknown",
-          ...(patient.email ? { email: patient.email } : {}),
-          bio: {
-            ...(dob ? { date_of_birth: dob } : {}),
-            ...(digits ? { phone_number: digits } : {}),
+    const postNexPatient = (email?: string) =>
+      nexRequest<any>("POST", "/patients", {
+        clinicId: clinic.id,
+        timeoutMs,
+        maxRetries: 1,
+        query: { subdomain: clinic.pmsSubdomain, location_id: clinic.pmsLocationId },
+        body: {
+          provider: firstProv ? { provider_id: idValue(firstProv) } : {},
+          patient: {
+            first_name: patient.firstName || "Patient",
+            last_name: patient.lastName || "Unknown",
+            ...(email ? { email } : {}),
+            bio: {
+              ...(dob ? { date_of_birth: dob } : {}),
+              ...(digits ? { phone_number: digits } : {}),
+            },
           },
         },
-      },
-    });
+      });
+    let created: any;
+    try {
+      created = await postNexPatient(patient.email || undefined);
+    } catch (e) {
+      // Some NexHealth practices require patient[email]; supply a non-routable placeholder only to NexHealth on 400/422 email error
+      if (e instanceof NexhealthError && (e.status === 400 || e.status === 422) && /email/i.test(e.message) && !patient.email) {
+        const fallback = config.nexhealth.fallbackEmail || `noemail+${digits || patient.id.slice(-10)}@${config.nexhealth.fallbackEmailDomain}`;
+        created = await postNexPatient(fallback);
+      } else {
+        throw e;
+      }
+    }
     const u = created?.data?.user ?? created?.data?.patient ?? created?.data ?? {};
     if (!u.id) throw new NexhealthError("NexHealth POST /patients did not return patient id", { code: "UPSTREAM" });
     matchedId = String(u.id);
@@ -856,8 +870,24 @@ export async function processNexhealthWebhookEvent(eventId: string): Promise<voi
       return;
     }
 
+    // Scope by NexHealth subdomain so two clinics sharing the same integer pmsAppointmentId never collide
+    let clinicFilterIds: string[] | null = null;
+    if (row.subdomain) {
+      const subClinics = await db.query.clinics.findMany({
+        where: eq(schema.clinics.pmsSubdomain, row.subdomain),
+        columns: { id: true },
+      });
+      if (!subClinics.length) {
+        await db.update(schema.pmsWebhookEvents).set({ status: "IGNORED", processedAt: new Date() }).where(eq(schema.pmsWebhookEvents.id, eventId));
+        return;
+      }
+      clinicFilterIds = subClinics.map((c) => c.id);
+    }
     const appt = await db.query.appointments.findFirst({
-      where: eq(schema.appointments.pmsAppointmentId, externalId),
+      where: clinicFilterIds
+        ? and(eq(schema.appointments.pmsAppointmentId, externalId), inArray(schema.appointments.clinicId, clinicFilterIds))
+        : eq(schema.appointments.pmsAppointmentId, externalId),
+      orderBy: [desc(schema.appointments.createdAt)],
     });
     if (!appt) {
       // Event may belong to manual/unrelated PMS activity or race slightly on commit: wait until safety-net/retry if < 30s old
@@ -886,6 +916,7 @@ export async function processNexhealthWebhookEvent(eventId: string): Promise<voi
       await failNexhealthAppointment(clinic, appt, failStatus, `Webhook reported ${event}`);
     } else if (event === "appointment_updated" && apptData?.cancelled === true && appt.status !== "CANCELLED") {
       await db.update(schema.appointments).set({ status: "CANCELLED", statusChangedAt: new Date(), pmsSyncedAt: new Date() }).where(eq(schema.appointments.id, appt.id));
+      await cancelOpenTasks(appt.id);
     }
 
     await db.update(schema.pmsWebhookEvents).set({ status: "PROCESSED", processedAt: new Date(), lastError: null }).where(eq(schema.pmsWebhookEvents.id, eventId));

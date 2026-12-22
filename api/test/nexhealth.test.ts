@@ -189,7 +189,7 @@ test("NexHealth: /calls/start defers slots; check_availability enforces 2-call c
   const whPayload = {
     event: "appointment_insertion.complete",
     subdomain: "nex_demo",
-    data: { appt: { id: Number(apptRow!.pmsAppointmentId), foreign_id: "PMS-881", updated_at: "2026-12-16T15:05:00Z" } },
+    data: { appt: { id: Number(apptRow!.pmsAppointmentId), foreign_id: "PMS-881", updated_at: new Date().toISOString() } },
   };
   const raw = Buffer.from(JSON.stringify(whPayload));
   const sig = crypto.createHmac("sha256", "test-wh-secret").update(raw).digest("hex");

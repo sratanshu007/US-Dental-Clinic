@@ -15,6 +15,7 @@ import { newPassword, passwordProblem } from "../lib/password";
 import { revokeAllSessions } from "./auth";
 import { planOf } from "../services/plans";
 import { readRecording } from "../services/recordings";
+import { pushAppointment } from "../services/pms";
 import { planView, upgradeMessage } from "../middleware/plan";
 import { clinicScope, requireAuth, requireRole } from "../middleware/auth";
 import { dailySummary, rangeSummary } from "../services/reports";
@@ -172,8 +173,11 @@ clinicRouter.post("/appointments/:id/reschedule", ah(async (req, res) => {
     with: { patient: true },
   });
   if (!old) throw notFound();
+  if (["CANCELLED", "RESCHEDULED"].includes(old.status)) {
+    throw badRequest("This appointment can no longer be rescheduled.");
+  }
   const { appointment: appt } = await bookAppointment({
-    clinicId, patientPhone: old.patient.phone, startAt, serviceId: old.serviceId, providerId: old.providerId,
+    clinicId, patientId: old.patientId, patientPhone: old.patient.phone, startAt, serviceId: old.serviceId, providerId: old.providerId,
     reason: old.reason ?? undefined, source: "STAFF", rescheduledFromId: old.id,
   });
   await audit(req, { action: "RESCHEDULE_APPOINTMENT", entity: "appointment", entityId: appt.id, clinicId, meta: { from: old.id } });
@@ -186,6 +190,21 @@ clinicRouter.patch("/appointments/:id/status", ah(async (req, res) => {
   const appt = await setAppointmentStatus(clinicId, req.params.id, status);
   await audit(req, { action: "SET_APPOINTMENT_STATUS", entity: "appointment", entityId: appt.id, clinicId, meta: { status } });
   res.json(appt);
+}));
+
+/** Allow any clinic staff member to retry a failed PMS push for their clinic. */
+clinicRouter.post("/appointments/:id/retry-pms", ah(async (req, res) => {
+  const clinicId = clinicScope(req);
+  const a = await db.query.appointments.findFirst({
+    where: and(eq(schema.appointments.id, req.params.id), eq(schema.appointments.clinicId, clinicId)),
+  });
+  if (!a) throw notFound();
+  try {
+    await pushAppointment(clinicId, a.id, a.rescheduledFromId ?? undefined);
+    res.json({ ok: true });
+  } catch (e) {
+    res.json({ ok: false, error: (e as Error).message });
+  }
 }));
 
 // ---------------- Patients ----------------
@@ -283,7 +302,9 @@ clinicRouter.post("/patients", ah(async (req, res) => {
   const b = z.object({
     phone: z.string(), firstName: z.string().optional(), lastName: z.string().optional(), email: z.string().email().optional(),
     smsConsent: z.boolean().optional(), callConsent: z.boolean().optional(),
+    dateOfBirth: z.string().optional(), insurance: z.string().max(200).optional(),
   }).parse(req.body);
+  if (b.dateOfBirth && !normalizeDob(b.dateOfBirth)) throw badRequest("Invalid date of birth");
   const phone = normalizeUsPhone(b.phone);
   if (!phone) throw badRequest("Invalid phone number");
   const p = await upsertPatient(clinicId, phone, b);
@@ -321,7 +342,7 @@ clinicRouter.get("/calls", ah(async (req, res) => {
       (digits.length >= 3 && (c.fromNumber.includes(digits) || c.toNumber.includes(digits))));
   }
   res.json(rows.map((c) => ({
-    id: c.id, direction: c.direction, purpose: c.purpose, fromNumber: c.fromNumber, toNumber: c.toNumber, startedAt: c.startedAt,
+    id: c.id, direction: c.direction, purpose: c.purpose, fromNumber: c.fromNumber, toNumber: c.toNumber, startedAt: c.startedAt, endedAt: c.endedAt,
     durationSec: c.durationSec, outcome: c.outcome, needsReview: c.needsReview, hasRecording: !!c.recordingPath,
     patient: c.patient ? { id: c.patient.id, firstName: c.patient.firstName, lastName: c.patient.lastName } : null,
   })));
@@ -623,6 +644,8 @@ clinicRouter.post("/team", ownerOnly, ah(async (req, res) => {
   }).parse(req.body);
   const weak = passwordProblem(b.password, { email: b.email, name: b.name });
   if (weak) throw badRequest(weak);
+  const existing = await db.query.users.findFirst({ where: eq(schema.users.email, b.email.toLowerCase()), columns: { id: true } });
+  if (existing) throw new HttpError(409, "That email is already registered.");
   const [u] = await db.insert(schema.users).values({
     clinicId, email: b.email.toLowerCase(), name: b.name, role: b.role, passwordHash: await bcrypt.hash(b.password, 12),
   }).returning();
@@ -962,6 +985,7 @@ clinicRouter.get("/sms", ah(async (req, res) => {
     });
   }
   const out = [...threads.values()].map((t) => ({ ...t, messages: t.messages.reverse() }));
+  await audit(req, { action: "LIST_SMS", clinicId, meta: { count: rows.length } });
   res.json(out);
 }));
 

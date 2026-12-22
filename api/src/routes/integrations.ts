@@ -167,8 +167,8 @@ integrationsRouter.post("/pms/sync", ah(async (req, res) => {
   }
 }));
 
-/** Lists available NexHealth Institutions & Locations from the developer portal (helps onboard / test Demo Clinic). */
-integrationsRouter.get("/pms/nexhealth/institutions", ah(async (_req, res) => {
+/** Lists available NexHealth Institutions & Locations from the developer portal (super admin only to prevent cross-clinic tenant enumeration). */
+integrationsRouter.get("/pms/nexhealth/institutions", requireRole("SUPER_ADMIN"), ah(async (_req, res) => {
   try {
     res.json({ ok: true, institutions: await listInstitutions() });
   } catch (e) {

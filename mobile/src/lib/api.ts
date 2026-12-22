@@ -99,7 +99,12 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
     onSignedOut?.();
   }
   const text = await r.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: any = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
   if (!r.ok) throw new ApiError(r.status, data?.error ?? `Request failed (${r.status})`);
   return data as T;
 }
@@ -131,8 +136,8 @@ export const patientName = (p?: { firstName?: string | null; lastName?: string |
   p ? [p.firstName, p.lastName].filter(Boolean).join(" ") || "Unknown" : "—";
 export const todayISO = () => new Date().toLocaleDateString("en-CA", { timeZone: clinicTz });
 export const addDays = (iso: string, n: number) => {
-  const d = new Date(`${iso}T12:00:00`);
-  d.setDate(d.getDate() + n);
+  const d = new Date(`${iso}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
   return d.toISOString().slice(0, 10);
 };
 export const money = (n: number) => "$" + Number(n || 0).toLocaleString("en-US");

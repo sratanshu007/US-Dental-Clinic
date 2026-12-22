@@ -54,6 +54,12 @@ function LoginForm() {
     }
   }
 
+  const showDemo = process.env.NEXT_PUBLIC_ENABLE_DEMO_LOGIN === "true";
+  const demoOwnerEmail = process.env.NEXT_PUBLIC_DEMO_OWNER_EMAIL ?? "";
+  const demoOwnerPass = process.env.NEXT_PUBLIC_DEMO_OWNER_PASSWORD ?? "";
+  const demoAdminEmail = process.env.NEXT_PUBLIC_DEMO_ADMIN_EMAIL ?? "";
+  const demoAdminPass = process.env.NEXT_PUBLIC_DEMO_ADMIN_PASSWORD ?? "";
+
   return (
     <div className="login-wrap">
       <form className="card login" onSubmit={submit}>
@@ -104,30 +110,34 @@ function LoginForm() {
           {busy ? "Signing in…" : mfaToken ? "Verify code" : "Sign in"}
         </button>
 
-        {!mfaToken ? (
+        {!mfaToken && showDemo && (demoOwnerEmail || demoAdminEmail) ? (
           <div style={{ display: "grid", gap: 8, marginTop: 16, paddingTop: 14, borderTop: "1px solid var(--line)" }}>
             <div className="small muted" style={{ fontWeight: 700, textTransform: "uppercase", letterSpacing: 0.4, fontSize: 11 }}>
               Quick Demo Access
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                style={{ justifyContent: "center" }}
-                disabled={busy}
-                onClick={() => demoLogin("owner@demo-dental.com", "ChangeMe-Owner-2026")}
-              >
-                Demo Clinic
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                style={{ justifyContent: "center" }}
-                disabled={busy}
-                onClick={() => demoLogin("admin@deificdigital.com", "ChangeMe-Admin-2026")}
-              >
-                Demo Admin
-              </button>
+              {demoOwnerEmail && demoOwnerPass ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ justifyContent: "center" }}
+                  disabled={busy}
+                  onClick={() => demoLogin(demoOwnerEmail, demoOwnerPass)}
+                >
+                  Demo Clinic
+                </button>
+              ) : null}
+              {demoAdminEmail && demoAdminPass ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ justifyContent: "center" }}
+                  disabled={busy}
+                  onClick={() => demoLogin(demoAdminEmail, demoAdminPass)}
+                >
+                  Demo Admin
+                </button>
+              ) : null}
             </div>
           </div>
         ) : null}
