@@ -1164,3 +1164,46 @@ button.link:hover { background: none; text-decoration: underline; }
 .consent-pill.yes:hover { background: #daf0e3; }
 .consent-pill.no { background: #fff0ed; color: #a8321c; }
 .consent-pill.no:hover { background: #ffe2dc; }
+
+/* Compact single-screen dashboard density (scrolls inside lists when crowded) */
+.main:has(.dash-compact) { padding-top: 16px; padding-bottom: 24px; }
+.dash-compact .page-head { margin-bottom: 10px; }
+.dash-compact h1 { font-size: 22px; margin-bottom: 2px; }
+.dash-compact .setup-banner { padding: 10px 14px; margin-bottom: 10px; border-radius: 14px; }
+.dash-compact .dash-kpi-grid { gap: 10px; margin-bottom: 10px; }
+.dash-compact .card { padding: 14px 16px; border-radius: 16px; }
+.dash-compact .card.stat { min-height: 0; padding: 11px 14px; }
+.dash-compact .card.stat .stat-icon { width: 28px; height: 28px; border-radius: 8px; }
+.dash-compact .card.stat .stat-mid { margin-top: 4px; }
+.dash-compact .card.stat .value { font-size: 23px; margin-top: 0; }
+.dash-compact .card.stat .kpi-progress { height: 4px; margin-top: 6px; }
+.dash-compact .card.stat .hint { font-size: 11.5px; margin-top: 5px; }
+.dash-compact .dash-search-bar { padding: 9px 12px; margin-bottom: 10px; }
+.dash-compact .dash-search-bar input { padding: 7px 11px; font-size: 13px; }
+.dash-compact .dash-bento { grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr); gap: 12px; }
+.dash-compact .dash-stack { gap: 12px; }
+.dash-compact .dash-card-head { margin-bottom: 8px; }
+.dash-compact h2 { font-size: 15.5px; margin: 0; }
+.dash-compact .chip { padding: 3px 10px; font-size: 11.5px; }
+.dash-scroll-queue { max-height: 310px; overflow-y: auto; }
+.dash-scroll-queue th { position: sticky; top: 0; z-index: 2; padding: 7px 10px; font-size: 10.5px; }
+.dash-scroll-queue td { padding: 8px 10px; font-size: 13px; }
+.dash-scroll-todo { max-height: 185px; overflow-y: auto; padding-right: 4px; }
+.dash-scroll-calls { max-height: 185px; overflow-y: auto; }
+.dash-scroll-wait { max-height: 130px; overflow-y: auto; padding-right: 4px; }
+.dash-compact .slots { max-height: 74px; overflow-y: auto; }
+.dash-compact .todo { padding: 7px 0; gap: 8px; }
+.dash-compact .call-item { padding: 8px 14px; }
+.dash-compact .call-avatar-sm { width: 28px; height: 28px; font-size: 11.5px; border-radius: 8px; }
+.dash-compact .bar { height: 96px; padding: 10px 4px 2px; }
+.dash-compact .chart-y { padding: 8px 0 18px; font-size: 10px; }
+.dash-compact .dash-submetrics { gap: 8px; margin-top: 8px; }
+.dash-compact .metric-tile { padding: 6px 9px; border-radius: 10px; }
+.dash-compact .metric-tile b { font-size: 15px; margin-top: 1px; }
+.dash-compact .slot { padding: 4px 10px; font-size: 12px; border-radius: 8px; }
+.dash-compact .fd-subhead { font-size: 13px; margin: 10px 0 6px; }
+.dash-compact textarea { min-height: 48px; padding: 7px 10px; font-size: 13px; }
+@media (max-width: 1120px) {
+  .dash-compact .dash-bento { grid-template-columns: 1fr; }
+  .dash-scroll-queue, .dash-scroll-todo, .dash-scroll-calls, .dash-scroll-wait { max-height: none; }
+}

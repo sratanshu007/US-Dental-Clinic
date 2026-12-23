@@ -297,7 +297,7 @@ export default function DashboardPage() {
   const todayDisplay = fmtDate(`${todayIso}T12:00:00Z`, tz);
 
   return (
-    <>
+    <div className="dash-compact">
       {!clinic.setupCompletedAt && session.user?.role !== "CLINIC_STAFF" && (
         <Link href="/setup" className="setup-banner">
           <div>
@@ -333,7 +333,7 @@ export default function DashboardPage() {
       <ErrorBox error={actionErr} />
 
       {/* 4 Live KPI Cards */}
-      <div className="grid k4" style={{ marginBottom: 18 }}>
+      <div className="grid k4 dash-kpi-grid">
         <Link href="/appointments" className="card stat accent-teal interactive" style={{ color: "inherit", textDecoration: "none" }}>
           <div className="stat-top">
             <span className="label">Today&apos;s visits</span>
@@ -407,7 +407,7 @@ export default function DashboardPage() {
       </div>
 
       {/* Patient Quick Finder + Front Desk Bar */}
-      <div className="card" style={{ marginBottom: 18, padding: "16px 20px" }}>
+      <div className="card dash-search-bar">
         <div className="row" style={{ gap: 10 }}>
           <div className="fd-find-wrap" ref={findWrapRef}>
             <input
@@ -470,24 +470,23 @@ export default function DashboardPage() {
         {/* LEFT COLUMN: Today's Patient Check-in Queue + Urgent Front-Desk Actions */}
         <div className="dash-stack">
           <div className="card" style={{ padding: 0, overflow: "hidden" }}>
-            <div style={{ padding: "18px 22px 14px", borderBottom: "1px solid var(--line-soft)" }}>
-              <div className="dash-card-head" style={{ marginBottom: 10 }}>
-                <div>
+            <div style={{ padding: "12px 16px 10px", borderBottom: "1px solid var(--line-soft)" }}>
+              <div className="dash-card-head" style={{ marginBottom: 0 }}>
+                <div className="row" style={{ gap: 8 }}>
                   <h2>Today&apos;s patient queue</h2>
-                  <div className="small muted">Check patients in as they arrive, seat them, and complete visits.</div>
+                  <span className="badge num">{todayQueue.length}</span>
                 </div>
-                <span className="badge num">{todayQueue.length} {todayQueue.length === 1 ? "visit" : "visits"}</span>
-              </div>
-              <div className="chips">
-                <button type="button" className={`chip ${queueFilter === "all" ? "on" : ""}`} onClick={() => setQueueFilter("all")}>All ({queueCounts.all})</button>
-                <button type="button" className={`chip ${queueFilter === "open" ? "on" : ""}`} onClick={() => setQueueFilter("open")}>Waiting ({queueCounts.open})</button>
-                <button type="button" className={`chip ${queueFilter === "in_office" ? "on" : ""}`} onClick={() => setQueueFilter("in_office")}>In office ({queueCounts.in_office})</button>
-                <button type="button" className={`chip ${queueFilter === "done" ? "on" : ""}`} onClick={() => setQueueFilter("done")}>Completed ({queueCounts.done})</button>
+                <div className="chips">
+                  <button type="button" className={`chip ${queueFilter === "all" ? "on" : ""}`} onClick={() => setQueueFilter("all")}>All ({queueCounts.all})</button>
+                  <button type="button" className={`chip ${queueFilter === "open" ? "on" : ""}`} onClick={() => setQueueFilter("open")}>Waiting ({queueCounts.open})</button>
+                  <button type="button" className={`chip ${queueFilter === "in_office" ? "on" : ""}`} onClick={() => setQueueFilter("in_office")}>In office ({queueCounts.in_office})</button>
+                  <button type="button" className={`chip ${queueFilter === "done" ? "on" : ""}`} onClick={() => setQueueFilter("done")}>Done ({queueCounts.done})</button>
+                </div>
               </div>
             </div>
 
             {filteredQueue.length === 0 ? (
-              <div className="empty-state">
+              <div className="empty-state" style={{ padding: "22px 16px" }}>
                 <div className="empty-icon" aria-hidden>
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="4" width="18" height="18" rx="2" /><line x1="16" y1="2" x2="16" y2="6" /><line x1="8" y1="2" x2="8" y2="6" /><line x1="3" y1="10" x2="21" y2="10" /></svg>
                 </div>
@@ -499,7 +498,7 @@ export default function DashboardPage() {
                 </div>
               </div>
             ) : (
-              <div style={{ overflowX: "auto" }}>
+              <div className="dash-scroll-queue">
                 <table>
                   <thead>
                     <tr>
@@ -611,17 +610,17 @@ export default function DashboardPage() {
           </div>
 
           <div className="card">
-            <div className="dash-card-head" style={{ marginBottom: 8 }}>
+            <div className="dash-card-head" style={{ marginBottom: 6 }}>
               <div className="row" style={{ gap: 8 }}>
                 <h2>Needs your action</h2>
                 {todoCount > 0 && <span className="dot">{todoCount}</span>}
               </div>
-              <span className="small muted">Transfers, new inquiries &amp; tomorrow&apos;s confirmations</span>
+              <span className="small muted">Callbacks, leads &amp; confirmations</span>
             </div>
             {todoCount === 0 ? (
-              <div className="ok" style={{ marginBottom: 0 }}>All caught up — no pending callbacks or unconfirmed tomorrow visits.</div>
+              <div className="ok" style={{ marginBottom: 0, padding: "8px 12px" }}>All caught up — no pending callbacks or unconfirmed tomorrow visits.</div>
             ) : (
-              <>
+              <div className="dash-scroll-todo">
                 {urgentCalls.map((c) => (
                   <div key={`call-${c.id}`} className="todo">
                     <Badge value="NO_SHOW" label="Urgent" />
@@ -669,7 +668,7 @@ export default function DashboardPage() {
                     </div>
                   </div>
                 ))}
-              </>
+              </div>
             )}
           </div>
         </div>
@@ -744,14 +743,14 @@ export default function DashboardPage() {
           </div>
 
           <div className="card" style={{ padding: 0, overflow: "hidden" }}>
-            <div className="dash-card-head" style={{ padding: "18px 20px 10px", marginBottom: 0, borderBottom: "1px solid var(--line-soft)" }}>
+            <div className="dash-card-head" style={{ padding: "12px 16px 8px", marginBottom: 0, borderBottom: "1px solid var(--line-soft)" }}>
               <h2>Recent AI calls</h2>
               <Link href="/calls" className="small">All calls →</Link>
             </div>
             {recentCalls.length === 0 ? (
-              <div className="empty">No calls logged yet.</div>
+              <div className="empty" style={{ padding: "18px 14px" }}>No calls logged yet.</div>
             ) : (
-              <div className="call-feed">
+              <div className="call-feed dash-scroll-calls">
                 {recentCalls.map((c) => (
                   <Link key={c.id} href={`/calls/${c.id}`} className="call-item">
                     <div className="row" style={{ gap: 10, minWidth: 0, flexWrap: "nowrap" }}>
@@ -795,19 +794,21 @@ export default function DashboardPage() {
 
             <h3 className="fd-subhead">Waiting list ({waitlistItems.length})</h3>
             {waitlistItems.length > 0 ? (
-              waitlistItems.map((w) => (
-                <div key={w.id} className="todo">
-                  <div>
-                    <b>{patientName(w.patient)}</b>
-                    <div className="small muted">
-                      {[w.serviceName, w.notes, w.preferredDate].filter(Boolean).join(" · ") || "Flexible time"}
+              <div className="dash-scroll-wait">
+                {waitlistItems.map((w) => (
+                  <div key={w.id} className="todo">
+                    <div>
+                      <b>{patientName(w.patient)}</b>
+                      <div className="small muted">
+                        {[w.serviceName, w.notes, w.preferredDate].filter(Boolean).join(" · ") || "Flexible time"}
+                      </div>
                     </div>
+                    <button className="small primary" onClick={() => openWaitlistBooking(w)}>
+                      {w.status === "NOTIFIED" ? "Book" : "Offer time"}
+                    </button>
                   </div>
-                  <button className="small primary" onClick={() => openWaitlistBooking(w)}>
-                    {w.status === "NOTIFIED" ? "Book" : "Offer time"}
-                  </button>
-                </div>
-              ))
+                ))}
+              </div>
             ) : (
               <div className="small muted" style={{ padding: "2px 0" }}>
                 Waitlist empty. <Link href="/appointments">Open schedule</Link>
@@ -888,7 +889,7 @@ export default function DashboardPage() {
           {toast}
         </div>
       )}
-    </>
+    </div>
   );
 }
 
