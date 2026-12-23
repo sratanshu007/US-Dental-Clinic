@@ -228,6 +228,11 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
     const badCount = Object.keys(validationErrs).length;
     if (badCount > 0) {
       setErr(`Please fix the ${badCount} highlighted ${badCount === 1 ? "field" : "fields"} in red below before creating the clinic.`);
+      setTimeout(() => {
+        const el = document.querySelector<HTMLElement>(".modal .field.invalid input, .modal .field.invalid select");
+        el?.focus();
+        el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 0);
       return;
     }
 

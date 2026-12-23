@@ -257,6 +257,7 @@ a.card:hover, .card.interactive:hover {
   box-shadow: var(--shadow-hover);
   border-color: #c7d5ce;
   transform: translateY(-1px);
+  text-decoration: none;
 }
 .grid { display: grid; gap: 18px; }
 .grid.k4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -317,6 +318,7 @@ a.card:hover, .card.interactive:hover {
 }
 @media (max-width: 640px) {
   .grid.k4, .grid.k3, .grid.k2 { grid-template-columns: 1fr; }
+  .visit-actions-grid, .dash-submetrics { grid-template-columns: 1fr; }
 }
 
 .stat { position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; min-height: 122px; }

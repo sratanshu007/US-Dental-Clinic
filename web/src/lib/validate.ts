@@ -38,7 +38,7 @@ export function isValidUsPhone(input: string): boolean {
 export function usPhoneError(raw: string, required: boolean, label = "Phone number"): string | null {
   const v = raw.trim();
   if (!v) return required ? `${label} is required` : null;
-  if (!isValidUsPhone(v)) return `Enter a valid 10-digit US ${label.toLowerCase()} (e.g. (210) 555-0142)`;
+  if (!isValidUsPhone(v)) return `Enter a valid 10-digit US number for ${label} (e.g. (210) 555-0142)`;
   return null;
 }
 
