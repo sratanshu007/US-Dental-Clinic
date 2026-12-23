@@ -54,7 +54,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     ],
   },
   {
-    title: "Patients & CRM",
+    title: "Patients & follow-up",
     items: [
       { href: "/patients", label: "Patients" },
       { href: "/crm", label: "CRM", crm: true },
@@ -62,7 +62,7 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     ],
   },
   {
-    title: "Clinic",
+    title: "Practice",
     items: [
       { href: "/reports", label: "Daily report" },
       { href: "/notifications", label: "Notifications", badge: true },
@@ -180,8 +180,8 @@ export default function Shell({ children }: { children: React.ReactNode }) {
         <div className="brand" style={{ justifyContent: "space-between" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
             <div className="brand-mark" aria-hidden>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+              <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M7 3c-2.5 0-4 2-4 4.5 0 3 1.5 4.5 2 7.5.4 2.5 1 6 2.5 6s1.6-3 2.2-5c.3-1 .7-1.5 2.3-1.5s2 .5 2.3 1.5c.6 2 .7 5 2.2 5s2.1-3.5 2.5-6c.5-3 2-4.5 2-7.5C21 5 19.5 3 17 3c-2 0-3 1-5 1S9 3 7 3z" />
               </svg>
             </div>
             <div>

@@ -56,22 +56,22 @@ function Report() {
       {loading && !data ? <Loading /> : s && (
         <>
           <div className="grid k4" style={{ marginBottom: 14 }}>
-            <div className="card stat"><div className="label">Scheduled</div><div className="value">{s.scheduled}</div></div>
-            <div className="card stat"><div className="label">Came</div><div className="value" style={{ color: "var(--green)" }}>{s.showed}</div></div>
-            <div className="card stat"><div className="label">No-show</div><div className="value" style={{ color: "var(--red)" }}>{s.noShow}</div></div>
-            <div className="card stat"><div className="label">Not marked</div><div className="value">{s.unmarked}</div></div>
+            <div className="card stat accent-teal"><div className="label">Scheduled</div><div className="value">{s.scheduled}</div></div>
+            <div className="card stat accent-green"><div className="label">Came</div><div className="value" style={{ color: "var(--green)" }}>{s.showed}</div></div>
+            <div className="card stat accent-red"><div className="label">No-show</div><div className="value" style={{ color: "var(--red)" }}>{s.noShow}</div></div>
+            <div className="card stat accent-blue"><div className="label">Not marked</div><div className="value">{s.unmarked}</div></div>
           </div>
           <div className="grid k4" style={{ marginBottom: 14 }}>
-            <div className="card stat">
+            <div className="card stat accent-teal">
               <div className="label">AI bookings</div>
               <div className="value">{s.newBookingsByAi}</div>
               {(s.pmsAutoSynced > 0 || s.pmsPendingSync > 0 || s.pmsFallbackFailed > 0) && (
                 <div className="hint">{s.pmsAutoSynced} PMS synced · {s.pmsFallbackFailed} fallback</div>
               )}
             </div>
-            <div className="card stat"><div className="label">Calls handled</div><div className="value">{s.callsHandled}</div></div>
-            <div className="card stat"><div className="label">New inquiries</div><div className="value">{s.newLeads}</div></div>
-            <div className="card stat"><div className="label">Avg rating</div><div className="value">{s.avgRating ?? "—"}</div><div className="hint">{s.feedbackCount} responses</div></div>
+            <div className="card stat accent-blue"><div className="label">Calls handled</div><div className="value">{s.callsHandled}</div></div>
+            <div className="card stat accent-teal"><div className="label">New inquiries</div><div className="value">{s.newLeads}</div></div>
+            <div className="card stat accent-green"><div className="label">Avg rating</div><div className="value">{s.avgRating ?? "—"}</div><div className="hint">{s.feedbackCount} responses</div></div>
           </div>
           {dentists.length > 1 && (
             <div className="card" style={{ padding: 0, marginBottom: 14 }}>

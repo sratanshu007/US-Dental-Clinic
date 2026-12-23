@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from "react";
 import { addDays, api, fmtDate, fmtPhone, fmtTime, patientName, todayISO } from "@/lib/api";
-import { Avatar, ErrorBox, Modal } from "./ui";
+import { usPhoneError } from "@/lib/validate";
+import { Avatar, ErrorBox, Field, Modal } from "./ui";
 
 export interface BookingPrefill {
   patientId?: string;
@@ -57,6 +58,7 @@ export default function BookingModal({ tz, services, providers, initialDate, pre
     callConsent: prefill?.callConsent ?? true,
   });
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrs, setFieldErrs] = useState<{ phone?: string | null; firstName?: string | null }>({});
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -121,7 +123,17 @@ export default function BookingModal({ tz, services, providers, initialDate, pre
   }
 
   async function save() {
-    if (!slot) return setError("Pick an available time slot");
+    if (!reschedule) {
+      const errs = {
+        phone: usPhoneError(form.phone, true, "Phone number"),
+        firstName: form.firstName.trim() ? null : "First name is required",
+      };
+      setFieldErrs(errs);
+      if (errs.phone || errs.firstName) {
+        return setError("Please fix the highlighted patient fields below.");
+      }
+    }
+    if (!slot) return setError("Pick an available time slot above");
     setBusy(true);
     setError(null);
     try {
@@ -260,9 +272,15 @@ export default function BookingModal({ tz, services, providers, initialDate, pre
       {!reschedule && (
         <>
           <div className="grid k3">
-            <div className="field"><label>Phone *</label><input value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} placeholder="(210) 555-0142" /></div>
-            <div className="field"><label>First name *</label><input value={form.firstName} onChange={(e) => setForm({ ...form, firstName: e.target.value })} /></div>
-            <div className="field"><label>Last name</label><input value={form.lastName} onChange={(e) => setForm({ ...form, lastName: e.target.value })} /></div>
+            <Field label="Phone *" error={fieldErrs.phone}>
+              <input value={form.phone} onChange={(e) => { setForm({ ...form, phone: e.target.value }); setFieldErrs((fe) => ({ ...fe, phone: null })); }} placeholder="(210) 555-0142" />
+            </Field>
+            <Field label="First name *" error={fieldErrs.firstName}>
+              <input value={form.firstName} onChange={(e) => { setForm({ ...form, firstName: e.target.value }); setFieldErrs((fe) => ({ ...fe, firstName: null })); }} />
+            </Field>
+            <Field label="Last name">
+              <input value={form.lastName} onChange={(e) => setForm({ ...form, lastName: e.target.value })} />
+            </Field>
           </div>
           <div className="field"><label>Visit note / reason</label><input value={form.reason} maxLength={200} onChange={(e) => setForm({ ...form, reason: e.target.value })} placeholder="cleaning, tooth pain, checkup…" /></div>
           <div className="row" style={{ marginBottom: 14 }}>
@@ -274,7 +292,7 @@ export default function BookingModal({ tz, services, providers, initialDate, pre
 
       <div className="row" style={{ justifyContent: "flex-end" }}>
         <button type="button" onClick={onClose}>Cancel</button>
-        <button type="button" className="primary" disabled={busy || !slot || (!reschedule && (!form.phone || !form.firstName))} onClick={save}>
+        <button type="button" className="primary" disabled={busy} onClick={save}>
           {busy ? "Saving…" : reschedule ? "Move appointment" : "Book appointment"}
         </button>
       </div>

@@ -33,7 +33,7 @@ export function useApi<T>(path: string | null) {
 }
 
 export const STATUS_LABEL: Record<string, string> = {
-  BOOKED: "Booked",
+  BOOKED: "Waiting to confirm",
   CONFIRMED: "Confirmed",
   SHOWED: "Came",
   NO_SHOW: "No-show",
@@ -41,7 +41,7 @@ export const STATUS_LABEL: Record<string, string> = {
   RESCHEDULED: "Rescheduled",
   NEW: "New inquiry",
   CONTACTED: "Contacted",
-  APPT: "Appointment booked",
+  APPT: "Visit booked",
   PLAN: "Treatment plan sent",
   WON: "Won",
   LOST: "Lost",
@@ -56,11 +56,39 @@ export function Stars({ n }: { n: number | null }) {
   return <span className="stars" title={`${n}/5`}>{"★".repeat(n)}{"☆".repeat(5 - n)}</span>;
 }
 
-const AV_COLORS = ["#0d7a6f", "#2563eb", "#7c3aed", "#db2777", "#ea580c", "#0891b2", "#4d7c0f", "#b45309"];
+const AV_COLORS = ["#00463c", "#0f8a72", "#173c33", "#1d4ed8", "#15803d", "#7a4a00", "#a8321c", "#334155"];
 export function Avatar({ name, size = 30 }: { name: string; size?: number }) {
   const color = AV_COLORS[[...name].reduce((s, c) => s + c.charCodeAt(0), 0) % AV_COLORS.length];
   const ini = name.split(" ").filter(Boolean).map((x) => x[0]).join("").slice(0, 2).toUpperCase() || "?";
   return <span className="av" style={{ background: color, width: size, height: size, fontSize: Math.round(size * 0.38) }}>{ini}</span>;
+}
+
+/** Shared form field wrapper that highlights the column in red and renders inline error text. */
+export function Field({
+  label,
+  error,
+  hint,
+  children,
+}: {
+  label: string;
+  error?: string | null;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={`field${error ? " invalid" : ""}`}>
+      <label>{label}</label>
+      {children}
+      {error ? (
+        <div className="field-err" role="alert">
+          <span aria-hidden>⚠</span>
+          <span>{error}</span>
+        </div>
+      ) : hint ? (
+        <div className="small muted" style={{ marginTop: 4 }}>{hint}</div>
+      ) : null}
+    </div>
+  );
 }
 
 export function Loading() {

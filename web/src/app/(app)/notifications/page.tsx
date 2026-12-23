@@ -52,7 +52,7 @@ export default function Notifications() {
             {data.map((n) => {
               const href = n.link ? linkFor(n.link) : null;
               return (
-              <tr key={n.id} style={{ background: n.readAt ? undefined : "#f4faf9" }}>
+              <tr key={n.id} style={{ background: n.readAt ? undefined : "var(--brand-soft)" }}>
                 <td style={{ width: 170 }} className="muted small">{fmtDateTime(n.createdAt)}</td>
                 <td><b>{n.title}</b><div className="muted">{n.body}</div></td>
                 <td className="small muted">{TYPES.find((t) => t[0] === n.type)?.[1] ?? ""}</td>

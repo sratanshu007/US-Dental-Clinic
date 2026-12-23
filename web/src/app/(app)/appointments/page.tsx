@@ -699,9 +699,9 @@ function Appointments() {
                       <td>
                         <span className="badge">{a.source === "STAFF" ? "Staff" : a.source === "SMS" ? "Text" : "AI call"}</span>
                         {a.pmsSyncStatus === "PENDING_SYNC" && <div className="small muted" style={{ marginTop: 3 }}>Syncing PMS…</div>}
-                        {a.pmsSyncStatus === "CONFIRMED" && a.pmsForeignId && <div className="small" style={{ color: "#15803d", marginTop: 3 }}>PMS #{a.pmsForeignId}</div>}
+                        {a.pmsSyncStatus === "CONFIRMED" && a.pmsForeignId && <div className="small" style={{ color: "var(--green)", marginTop: 3 }}>PMS #{a.pmsForeignId}</div>}
                         {(a.pmsSyncStatus === "FAILED" || a.pmsSyncStatus === "TIMED_OUT") && (
-                          <div className="small" style={{ color: "#b91c1c", marginTop: 3 }} title={a.pmsError || "Sync failed"} onClick={(e) => e.stopPropagation()}>
+                          <div className="small" style={{ color: "var(--red)", marginTop: 3 }} title={a.pmsError || "Sync failed"} onClick={(e) => e.stopPropagation()}>
                             PMS failed{" "}
                             <button type="button" className="small link" disabled={busyId === a.id} onClick={() => retryPms(a.id)}>Retry</button>
                           </div>

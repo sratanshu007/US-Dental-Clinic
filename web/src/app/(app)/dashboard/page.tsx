@@ -4,9 +4,10 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api, fmtPhone, fmtTime, patientName, session, todayISO } from "@/lib/api";
+import { usPhoneError } from "@/lib/validate";
 import BookingModal, { type BookingPrefill } from "@/components/BookingModal";
 import ContactDrawer from "@/components/ContactDrawer";
-import { Badge, DashboardSkeleton, ErrorBox, Modal, useApi } from "@/components/ui";
+import { Badge, DashboardSkeleton, ErrorBox, Field, Modal, useApi } from "@/components/ui";
 
 type DeskStage = "Arrived" | "In chair";
 
@@ -394,6 +395,11 @@ export default function DashboardPage() {
                     <td>
                       {open && (
                         <div className="row" style={{ gap: 6 }}>
+                          {!patient?.insurance && (
+                            <span className="badge warn" title="Ask patient for insurance details at check-in">
+                              Ask insurance
+                            </span>
+                          )}
                           {desk.ins[a.id] ? (
                             <button
                               type="button"
@@ -654,11 +660,11 @@ export default function DashboardPage() {
             position: "fixed",
             right: 20,
             bottom: 20,
-            background: "#0f1b2a",
+            background: "var(--brand)",
             color: "#fff",
             padding: "11px 16px",
-            borderRadius: 10,
-            boxShadow: "0 10px 26px rgba(15, 23, 42, 0.24)",
+            borderRadius: 12,
+            boxShadow: "0 10px 26px rgba(0, 70, 60, 0.28)",
             zIndex: 60,
             fontSize: 13,
             fontWeight: 600,
@@ -689,25 +695,36 @@ function NewInquiryModal({
     ownerId: "",
   });
   const [err, setErr] = useState<string | null>(null);
+  const [fieldErrs, setFieldErrs] = useState<{ name?: string | null; phone?: string | null }>({});
   const [saving, setSaving] = useState(false);
 
-  async function save() {
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    const errs = {
+      name: form.name.trim() ? null : "Patient or lead name is required",
+      phone: usPhoneError(form.phone, true, "Phone number"),
+    };
+    setFieldErrs(errs);
+    if (errs.name || errs.phone) {
+      setErr("Please fix the highlighted fields.");
+      return;
+    }
     setSaving(true);
     setErr(null);
     try {
       const created = await api<{ id: string }>("/api/crm/leads", {
         body: {
-          name: form.name,
-          phone: form.phone,
+          name: form.name.trim(),
+          phone: form.phone.trim(),
           source: form.source,
           value: Math.max(0, Math.round(Number(form.value) || 0)),
-          interest: form.interest || undefined,
+          interest: form.interest.trim() || undefined,
           ownerId: form.ownerId || null,
         },
       });
       onDone(created.id);
-    } catch (e: any) {
-      setErr(e.message);
+    } catch (ex: any) {
+      setErr(ex.message);
     } finally {
       setSaving(false);
     }
@@ -716,51 +733,51 @@ function NewInquiryModal({
   return (
     <Modal title="Add inquiry" onClose={onClose}>
       <ErrorBox error={err} />
-      <div className="grid k2">
-        <div className="field">
-          <label>Name *</label>
-          <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+      <form onSubmit={save} noValidate>
+        <div className="grid k2">
+          <Field label="Name *" error={fieldErrs.name}>
+            <input value={form.name} onChange={(e) => { setForm({ ...form, name: e.target.value }); setFieldErrs((fe) => ({ ...fe, name: null })); }} />
+          </Field>
+          <Field label="Phone *" error={fieldErrs.phone}>
+            <input
+              value={form.phone}
+              placeholder="(210) 555-0100"
+              onChange={(e) => { setForm({ ...form, phone: e.target.value }); setFieldErrs((fe) => ({ ...fe, phone: null })); }}
+            />
+          </Field>
+          <div className="field">
+            <label>Source</label>
+            <select value={form.source} onChange={(e) => setForm({ ...form, source: e.target.value })}>
+              {INQUIRY_SOURCES.map((s) => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field">
+            <label>Owner</label>
+            <select value={form.ownerId} onChange={(e) => setForm({ ...form, ownerId: e.target.value })}>
+              <option value="">Unassigned</option>
+              {owners.map((o) => (
+                <option key={o.id} value={o.id}>{o.name}</option>
+              ))}
+            </select>
+          </div>
         </div>
         <div className="field">
-          <label>Phone *</label>
+          <label>Interested in</label>
           <input
-            value={form.phone}
-            placeholder="(210) 555-0100"
-            onChange={(e) => setForm({ ...form, phone: e.target.value })}
+            value={form.interest}
+            placeholder="e.g. Invisalign, implants, teeth whitening"
+            onChange={(e) => setForm({ ...form, interest: e.target.value })}
           />
         </div>
-        <div className="field">
-          <label>Source</label>
-          <select value={form.source} onChange={(e) => setForm({ ...form, source: e.target.value })}>
-            {INQUIRY_SOURCES.map((s) => (
-              <option key={s} value={s}>{s}</option>
-            ))}
-          </select>
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <button type="button" onClick={onClose}>Cancel</button>
+          <button type="submit" className="primary" disabled={saving}>
+            {saving ? "Saving…" : "Create contact"}
+          </button>
         </div>
-        <div className="field">
-          <label>Owner</label>
-          <select value={form.ownerId} onChange={(e) => setForm({ ...form, ownerId: e.target.value })}>
-            <option value="">Unassigned</option>
-            {owners.map((o) => (
-              <option key={o.id} value={o.id}>{o.name}</option>
-            ))}
-          </select>
-        </div>
-      </div>
-      <div className="field">
-        <label>Interested in</label>
-        <input
-          value={form.interest}
-          placeholder="e.g. Invisalign, implants, teeth whitening"
-          onChange={(e) => setForm({ ...form, interest: e.target.value })}
-        />
-      </div>
-      <div className="row" style={{ justifyContent: "flex-end" }}>
-        <button onClick={onClose}>Cancel</button>
-        <button className="primary" disabled={saving || !form.name.trim() || !form.phone.trim()} onClick={save}>
-          {saving ? "Saving…" : "Create contact"}
-        </button>
-      </div>
+      </form>
     </Modal>
   );
 }

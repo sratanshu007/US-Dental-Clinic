@@ -66,24 +66,23 @@ function LoginForm() {
         <div className="row" style={{ gap: 12, marginBottom: 18 }}>
           <div
             style={{
-              width: 42,
-              height: 42,
+              width: 44,
+              height: 44,
               borderRadius: 12,
-              background: "linear-gradient(135deg, #14b8a6 0%, #0d7a6f 100%)",
+              background: "#00463c",
               display: "inline-flex",
               alignItems: "center",
               justifyContent: "center",
-              color: "#fff",
-              boxShadow: "0 6px 16px rgba(13, 122, 111, 0.25)",
+              color: "#e6f5c8",
               flexShrink: 0,
             }}
           >
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M7 3c-2.5 0-4 2-4 4.5 0 3 1.5 4.5 2 7.5.4 2.5 1 6 2.5 6s1.6-3 2.2-5c.3-1 .7-1.5 2.3-1.5s2 .5 2.3 1.5c.6 2 .7 5 2.2 5s2.1-3.5 2.5-6c.5-3 2-4.5 2-7.5C21 5 19.5 3 17 3c-2 0-3 1-5 1S9 3 7 3z" />
             </svg>
           </div>
           <div>
-            <h1 style={{ fontSize: 21, margin: 0 }}>Dental AI Receptionist</h1>
+            <h1 style={{ fontSize: 22, margin: 0 }}>Dental AI Receptionist</h1>
             <p className="muted small" style={{ margin: "2px 0 0" }}>US Practice Front-Desk &amp; Voice OS</p>
           </div>
         </div>

@@ -190,7 +190,8 @@ export default function CallPage({ params }: { params: Promise<{ id: string }> }
                         width: 28,
                         height: 28,
                         fontSize: 11,
-                        background: "linear-gradient(135deg, #14b8a6 0%, #0d7a6f 100%)",
+                        background: "#00463c",
+                        color: "#e6f5c8",
                         marginTop: 18,
                       }}
                     >

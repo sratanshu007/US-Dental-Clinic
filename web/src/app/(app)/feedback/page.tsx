@@ -17,9 +17,9 @@ export default function Feedback() {
     <>
       <div className="page-head"><div><h1>Patient feedback</h1><div className="muted">Collected by the AI after each visit (call or text).</div></div></div>
       <div className="grid k3" style={{ marginBottom: 14 }}>
-        <div className="card stat"><div className="label">Average rating</div><div className="value">{avg}</div></div>
-        <div className="card stat"><div className="label">Responses</div><div className="value">{all.data?.length ?? 0}</div></div>
-        <div className="card stat"><div className="label">Needs attention (≤3)</div><div className="value" style={{ color: low ? "var(--red)" : undefined }}>{low}</div></div>
+        <div className="card stat accent-green"><div className="label">Average rating</div><div className="value">{avg}</div></div>
+        <div className="card stat accent-teal"><div className="label">Responses</div><div className="value">{all.data?.length ?? 0}</div></div>
+        <div className="card stat accent-red"><div className="label">Needs attention (≤3)</div><div className="value" style={{ color: low ? "var(--red)" : undefined }}>{low}</div></div>
       </div>
       <ErrorBox error={error} />
       <div className="card" style={{ padding: 0 }}>

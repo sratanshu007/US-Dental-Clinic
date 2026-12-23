@@ -55,8 +55,13 @@ export const session = {
   },
 };
 
+export interface ApiDetail {
+  path?: (string | number)[];
+  message?: string;
+}
+
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public details?: ApiDetail[]) {
     super(message);
   }
 }
@@ -108,10 +113,11 @@ export async function api<T = any>(path: string, init: { method?: string; body?:
     data = null;
   }
   if (!r.ok) {
-    const issue = Array.isArray(data?.details) && data.details[0]
-      ? ` (${Array.isArray(data.details[0].path) && data.details[0].path.length ? `${data.details[0].path.join(".")}: ` : ""}${data.details[0].message ?? ""})`
+    const details = Array.isArray(data?.details) ? (data.details as ApiDetail[]) : undefined;
+    const issue = details?.[0]
+      ? ` (${Array.isArray(details[0].path) && details[0].path.length ? `${details[0].path.join(".")}: ` : ""}${details[0].message ?? ""})`
       : "";
-    throw new ApiError(r.status, `${data?.error ?? `Request failed (${r.status})`}${issue}`);
+    throw new ApiError(r.status, `${data?.error ?? `Request failed (${r.status})`}${issue}`, details);
   }
   return data as T;
 }
