@@ -58,8 +58,12 @@ export default function BookingModal({ tz, services, providers, initialDate, pre
     callConsent: prefill?.callConsent ?? true,
   });
   const [error, setError] = useState<string | null>(null);
-  const [fieldErrs, setFieldErrs] = useState<{ phone?: string | null; firstName?: string | null }>({});
+  const [touched, setTouched] = useState<{ phone?: boolean; firstName?: boolean }>({});
+  const [submitted, setSubmitted] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const phoneErr = !reschedule && (form.phone || touched.phone || submitted) ? usPhoneError(form.phone, true, "Phone number") : null;
+  const firstErr = !reschedule && (form.firstName || touched.firstName || submitted) && !form.firstName.trim() ? "First name is required" : null;
 
   useEffect(() => {
     setSlots(null);
@@ -123,13 +127,11 @@ export default function BookingModal({ tz, services, providers, initialDate, pre
   }
 
   async function save() {
+    setSubmitted(true);
     if (!reschedule) {
-      const errs = {
-        phone: usPhoneError(form.phone, true, "Phone number"),
-        firstName: form.firstName.trim() ? null : "First name is required",
-      };
-      setFieldErrs(errs);
-      if (errs.phone || errs.firstName) {
+      const pErr = usPhoneError(form.phone, true, "Phone number");
+      const fErr = form.firstName.trim() ? null : "First name is required";
+      if (pErr || fErr) {
         return setError("Please fix the highlighted patient fields below.");
       }
     }
@@ -272,11 +274,11 @@ export default function BookingModal({ tz, services, providers, initialDate, pre
       {!reschedule && (
         <>
           <div className="grid k3">
-            <Field label="Phone *" error={fieldErrs.phone}>
-              <input value={form.phone} onChange={(e) => { setForm({ ...form, phone: e.target.value }); setFieldErrs((fe) => ({ ...fe, phone: null })); }} placeholder="(210) 555-0142" />
+            <Field label="Phone *" error={phoneErr}>
+              <input value={form.phone} onBlur={() => setTouched((t) => ({ ...t, phone: true }))} onChange={(e) => setForm({ ...form, phone: e.target.value })} placeholder="(210) 555-0142" />
             </Field>
-            <Field label="First name *" error={fieldErrs.firstName}>
-              <input value={form.firstName} onChange={(e) => { setForm({ ...form, firstName: e.target.value }); setFieldErrs((fe) => ({ ...fe, firstName: null })); }} />
+            <Field label="First name *" error={firstErr}>
+              <input value={form.firstName} onBlur={() => setTouched((t) => ({ ...t, firstName: true }))} onChange={(e) => setForm({ ...form, firstName: e.target.value })} />
             </Field>
             <Field label="Last name">
               <input value={form.lastName} onChange={(e) => setForm({ ...form, lastName: e.target.value })} />

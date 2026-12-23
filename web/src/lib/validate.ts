@@ -19,12 +19,14 @@ export const US_TIMEZONES = [
   "Pacific/Honolulu",
 ];
 
-/** Mirrors api/src/lib/phone.ts normalizeUsPhone logic for instant UI validation. */
+/** Mirrors api/src/lib/phone.ts normalizeUsPhone logic and rejects invalid letters. */
 export function isValidUsPhone(input: string): boolean {
-  const trimmed = input.trim().replace(/\s*(?:ext\.?|x)\s*\d+$/i, "").trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith("+") && !trimmed.startsWith("+1")) return false;
-  const digits = trimmed.replace(/\D/g, "");
+  const withoutExt = input.trim().replace(/\s*(?:ext\.?|x)\s*\d+$/i, "").trim();
+  if (!withoutExt) return false;
+  // Reject alphabetic characters (e.g. "wfffe43" or "210abc5550")
+  if (/[a-zA-Z]/.test(withoutExt)) return false;
+  if (withoutExt.startsWith("+") && !withoutExt.startsWith("+1")) return false;
+  const digits = withoutExt.replace(/\D/g, "");
   let e164: string | null = null;
   if (digits.length === 10) e164 = `+1${digits}`;
   else if (digits.length === 11 && digits.startsWith("1")) e164 = `+${digits}`;

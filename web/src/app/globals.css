@@ -519,7 +519,8 @@ button.link:hover { background: none; text-decoration: underline; }
 .ok { padding: 12px 15px; border-radius: 12px; background: var(--green-soft); border: 1px solid #c5ebd4; color: var(--green); margin-bottom: 14px; font-size: 13.5px; font-weight: 600; }
 .empty { padding: 34px 20px; text-align: center; color: var(--muted); font-size: 13.5px; }
 .modal-back { position: fixed; inset: 0; background: rgba(16, 32, 28, 0.5); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
-.modal { background: #fff; border: 1px solid var(--line); border-radius: 22px; width: 100%; max-width: 600px; max-height: 90vh; overflow: auto; padding: 24px; box-shadow: 0 24px 60px rgba(16, 32, 28, 0.22); }
+.modal { background: #fff; border: 1px solid var(--line); border-radius: 20px; width: 100%; max-width: 620px; max-height: 92vh; overflow: auto; padding: 20px 24px; box-shadow: 0 24px 60px rgba(16, 32, 28, 0.22); }
+.modal .field { margin-bottom: 10px; }
 .slots { display: flex; flex-wrap: wrap; gap: 7px; }
 .slot { padding: 7px 12px; border-radius: 10px; border: 1px solid var(--line); background: #fff; font-weight: 600; font-size: 13px; }
 .slot.sel { border-color: var(--brand); background: var(--lime); color: var(--brand); }
@@ -967,6 +968,33 @@ button.link:hover { background: none; text-decoration: underline; }
   background: #daf0b0;
   border-color: #daf0b0;
   text-decoration: none;
+}
+
+.dash-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.dash-card-head h2 { margin: 0; }
+.dash-submetrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+.call-avatar-sm {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
 }
 
 .todo {

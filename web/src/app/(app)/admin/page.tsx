@@ -53,7 +53,7 @@ function validateClinicForm(f: ClinicForm): FormErrors {
   const transferErr = usPhoneError(f.transferNumber, false, "Staff transfer number");
   if (transferErr) errs.transferNumber = transferErr;
 
-  if (!f.ownerName.trim()) errs.ownerName = "Owner full name is required";
+  if (f.ownerName.trim().length < 2) errs.ownerName = "Owner full name is required (min 2 chars)";
 
   const emErr = emailError(f.ownerEmail, true);
   if (emErr) errs.ownerEmail = emErr;
@@ -179,13 +179,20 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
   const [touched, setTouched] = useState<Partial<Record<keyof ClinicForm, boolean>>>({});
   const [submitted, setSubmitted] = useState(false);
   const [serverFieldErrs, setServerFieldErrs] = useState<FormErrors>({});
+  const [showPw, setShowPw] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [insts, setInsts] = useState<any[] | null>(null);
 
   const clientErrs = validateClinicForm(f);
-  const fieldErr = (k: keyof ClinicForm) =>
-    serverFieldErrs[k] ?? (submitted || touched[k] ? clientErrs[k] : undefined);
+
+  // Instant validation while typing non-empty values, plus empty-required checks on blur/submit
+  const fieldErr = (k: keyof ClinicForm) => {
+    if (serverFieldErrs[k]) return serverFieldErrs[k];
+    const hasValue = String(f[k] ?? "").length > 0;
+    if (hasValue || touched[k] || submitted) return clientErrs[k];
+    return undefined;
+  };
 
   const set = (k: keyof ClinicForm) => (e: any) => {
     const val = e.target.value;
@@ -218,8 +225,9 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
     setServerFieldErrs({});
 
     const validationErrs = validateClinicForm(f);
-    if (Object.keys(validationErrs).length > 0) {
-      setErr("Please fix the highlighted fields in red before creating the clinic.");
+    const badCount = Object.keys(validationErrs).length;
+    if (badCount > 0) {
+      setErr(`Please fix the ${badCount} highlighted ${badCount === 1 ? "field" : "fields"} in red below before creating the clinic.`);
       return;
     }
 
@@ -260,15 +268,19 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
   return (
     <Modal title="Add clinic" onClose={onClose}>
       <ErrorBox error={err} />
-      <p className="small muted" style={{ marginTop: 0 }}>
+      <p className="small muted" style={{ marginTop: 0, marginBottom: 12 }}>
         Before going live: buy the Plivo number, point it to the voice agent, and sign a BAA with the clinic.
       </p>
       <form onSubmit={save} noValidate>
         <Field label="Clinic name *" error={fieldErr("name")}>
           <input value={f.name} onChange={set("name")} onBlur={touch("name")} placeholder="e.g. Brightside Family Dental" />
         </Field>
-        <div className="grid k2">
-          <Field label="Plivo AI number *" error={fieldErr("aiPhoneNumber")} hint="10-digit US number">
+        <div className="grid k2" style={{ gap: 12 }}>
+          <Field
+            label="Plivo AI number *"
+            error={fieldErr("aiPhoneNumber")}
+            hint={f.aiPhoneNumber && !fieldErr("aiPhoneNumber") ? "Valid 10-digit US number" : "10-digit US number, e.g. (210) 555-0100"}
+          >
             <input value={f.aiPhoneNumber} onChange={set("aiPhoneNumber")} onBlur={touch("aiPhoneNumber")} placeholder="+1 210 555 0100" />
           </Field>
           <Field label="Time zone *" error={fieldErr("timezone")}>
@@ -279,13 +291,13 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
           <Field label="Address" error={fieldErr("address")}>
             <input value={f.address} onChange={set("address")} onBlur={touch("address")} placeholder="123 Main St, Austin, TX" />
           </Field>
-          <Field label="Staff transfer number" error={fieldErr("transferNumber")} hint="For emergencies & live handoff">
+          <Field label="Staff transfer number" error={fieldErr("transferNumber")} hint="Optional: 10-digit US number">
             <input value={f.transferNumber} onChange={set("transferNumber")} onBlur={touch("transferNumber")} placeholder="(210) 555-0199" />
           </Field>
         </div>
 
-        <h3>Clinic owner login</h3>
-        <div className="grid k2">
+        <h3 style={{ marginTop: 10, marginBottom: 8 }}>Clinic owner login</h3>
+        <div className="grid k2" style={{ gap: 12 }}>
           <Field label="Owner name *" error={fieldErr("ownerName")}>
             <input value={f.ownerName} onChange={set("ownerName")} onBlur={touch("ownerName")} placeholder="Dr. Maria Lopez" />
           </Field>
@@ -296,12 +308,23 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
         <Field
           label="Temporary password (12+ characters) *"
           error={fieldErr("ownerPassword")}
-          hint="Use at least 12 chars and 6 unique symbols; avoid using owner name or email."
+          hint="At least 12 characters and 6 unique characters; avoid owner name/email."
         >
-          <input type="password" value={f.ownerPassword} onChange={set("ownerPassword")} onBlur={touch("ownerPassword")} placeholder="Create a strong temporary password" />
+          <div style={{ display: "flex", gap: 6 }}>
+            <input
+              type={showPw ? "text" : "password"}
+              value={f.ownerPassword}
+              onChange={set("ownerPassword")}
+              onBlur={touch("ownerPassword")}
+              placeholder="Minimum 12 characters"
+            />
+            <button type="button" className="small" onClick={() => setShowPw((v) => !v)}>
+              {showPw ? "Hide" : "Show"}
+            </button>
+          </div>
         </Field>
 
-        <div className="grid k2">
+        <div className="grid k2" style={{ gap: 12 }}>
           <Field label="Plan" error={fieldErr("plan")}>
             <select value={f.plan} onChange={set("plan")}>
               <option value="STARTER">Starter — $499/mo, 1,500 min</option>
@@ -360,7 +383,7 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
                 </select>
               </div>
             )}
-            <div className="grid k2">
+            <div className="grid k2" style={{ gap: 12 }}>
               <Field label="NexHealth Subdomain *" error={fieldErr("pmsSubdomain")}>
                 <input value={f.pmsSubdomain} onChange={set("pmsSubdomain")} onBlur={touch("pmsSubdomain")} placeholder="e.g. demo_dental" />
               </Field>
@@ -371,7 +394,7 @@ function NewClinic({ onClose, onDone }: { onClose: () => void; onDone: () => voi
           </>
         )}
 
-        <div className="row" style={{ justifyContent: "flex-end", marginTop: 6 }}>
+        <div className="row" style={{ justifyContent: "flex-end", marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--line-soft)" }}>
           <button type="button" onClick={onClose}>Cancel</button>
           <button type="submit" className="primary" disabled={busy}>
             {busy ? "Creating…" : "Create clinic"}

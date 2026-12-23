@@ -15,25 +15,26 @@ export default function Patients() {
   const [importing, setImporting] = useState(false);
   const [adding, setAdding] = useState(false);
   const [form, setForm] = useState({ phone: "", firstName: "", lastName: "", dateOfBirth: "", insurance: "" });
-  const [fieldErrs, setFieldErrs] = useState<{ phone?: string | null; firstName?: string | null; dateOfBirth?: string | null }>({});
+  const [touched, setTouched] = useState<{ phone?: boolean; firstName?: boolean; dateOfBirth?: boolean }>({});
+  const [submitted, setSubmitted] = useState(false);
+  const [serverErrs, setServerErrs] = useState<{ phone?: string | null; firstName?: string | null; dateOfBirth?: string | null }>({});
   const [saveErr, setSaveErr] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const isOwner = session.user?.role !== "CLINIC_STAFF";
 
-  function validateAdd() {
-    const errs = {
-      phone: usPhoneError(form.phone, true, "Phone number"),
-      firstName: form.firstName.trim() ? null : "First name is required",
-      dateOfBirth: dobError(form.dateOfBirth, false),
-    };
-    setFieldErrs(errs);
-    return !errs.phone && !errs.firstName && !errs.dateOfBirth;
-  }
+  const phoneErr = serverErrs.phone ?? ((form.phone || touched.phone || submitted) ? usPhoneError(form.phone, true, "Phone number") : null);
+  const firstErr = serverErrs.firstName ?? ((form.firstName || touched.firstName || submitted) && !form.firstName.trim() ? "First name is required" : null);
+  const dobErr = serverErrs.dateOfBirth ?? ((form.dateOfBirth || touched.dateOfBirth || submitted) ? dobError(form.dateOfBirth, false) : null);
 
   async function addPatient(e: React.FormEvent) {
     e.preventDefault();
+    setSubmitted(true);
     setSaveErr(null);
-    if (!validateAdd()) {
+    setServerErrs({});
+    const pErr = usPhoneError(form.phone, true, "Phone number");
+    const fErr = form.firstName.trim() ? null : "First name is required";
+    const dErr = dobError(form.dateOfBirth, false);
+    if (pErr || fErr || dErr) {
       setSaveErr("Please fix the highlighted fields before saving.");
       return;
     }
@@ -52,12 +53,14 @@ export default function Patients() {
         },
       });
       setForm({ phone: "", firstName: "", lastName: "", dateOfBirth: "", insurance: "" });
-      setFieldErrs({});
+      setTouched({});
+      setSubmitted(false);
+      setServerErrs({});
       setAdding(false);
       await reload();
     } catch (err: any) {
-      if (/phone/i.test(err.message)) setFieldErrs((fe) => ({ ...fe, phone: err.message }));
-      if (/birth/i.test(err.message)) setFieldErrs((fe) => ({ ...fe, dateOfBirth: err.message }));
+      if (/phone/i.test(err.message)) setServerErrs((fe) => ({ ...fe, phone: err.message }));
+      if (/birth/i.test(err.message)) setServerErrs((fe) => ({ ...fe, dateOfBirth: err.message }));
       setSaveErr(err.message);
     } finally {
       setSaving(false);
@@ -73,7 +76,7 @@ export default function Patients() {
         </div>
         <div className="row" style={{ gap: 8 }}>
           {isOwner && <button onClick={() => setImporting(true)}>Import CSV</button>}
-          <button className="primary" onClick={() => { setAdding(true); setFieldErrs({}); setSaveErr(null); }}>+ Add patient</button>
+          <button className="primary" onClick={() => { setAdding(true); setTouched({}); setSubmitted(false); setServerErrs({}); setSaveErr(null); }}>+ Add patient</button>
         </div>
       </div>
 
@@ -82,18 +85,20 @@ export default function Patients() {
         <Modal title="Add patient" onClose={() => setAdding(false)}>
           <ErrorBox error={saveErr} />
           <form onSubmit={addPatient} noValidate>
-            <Field label="Phone *" error={fieldErrs.phone} hint="10-digit US number">
+            <Field label="Phone *" error={phoneErr} hint="10-digit US number">
               <input
                 value={form.phone}
-                onChange={(e) => { setForm({ ...form, phone: e.target.value }); setFieldErrs((fe) => ({ ...fe, phone: null })); }}
+                onBlur={() => setTouched((t) => ({ ...t, phone: true }))}
+                onChange={(e) => { setForm({ ...form, phone: e.target.value }); setServerErrs((fe) => ({ ...fe, phone: null })); }}
                 placeholder="(210) 555-0142"
               />
             </Field>
             <div className="grid k2">
-              <Field label="First name *" error={fieldErrs.firstName}>
+              <Field label="First name *" error={firstErr}>
                 <input
                   value={form.firstName}
-                  onChange={(e) => { setForm({ ...form, firstName: e.target.value }); setFieldErrs((fe) => ({ ...fe, firstName: null })); }}
+                  onBlur={() => setTouched((t) => ({ ...t, firstName: true }))}
+                  onChange={(e) => { setForm({ ...form, firstName: e.target.value }); setServerErrs((fe) => ({ ...fe, firstName: null })); }}
                 />
               </Field>
               <Field label="Last name">
@@ -101,11 +106,12 @@ export default function Patients() {
               </Field>
             </div>
             <div className="grid k2">
-              <Field label="Date of birth" error={fieldErrs.dateOfBirth}>
+              <Field label="Date of birth" error={dobErr}>
                 <input
                   type="date"
                   value={form.dateOfBirth}
-                  onChange={(e) => { setForm({ ...form, dateOfBirth: e.target.value }); setFieldErrs((fe) => ({ ...fe, dateOfBirth: null })); }}
+                  onBlur={() => setTouched((t) => ({ ...t, dateOfBirth: true }))}
+                  onChange={(e) => { setForm({ ...form, dateOfBirth: e.target.value }); setServerErrs((fe) => ({ ...fe, dateOfBirth: null })); }}
                 />
               </Field>
               <Field label="Insurance (optional)">
