@@ -51,7 +51,6 @@ const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
       { href: "/appointments", label: "Appointments" },
       { href: "/slots", label: "Slots" },
       { href: "/calls", label: "Calls" },
-      { href: "/messages", label: "Messages" },
     ],
   },
   {

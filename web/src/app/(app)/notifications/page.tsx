@@ -10,7 +10,8 @@ const TYPES: [string, string][] = [
   ["NEW_BOOKING", "Bookings"], ["NEW_LEAD", "New inquiries"], ["TASKS", "Follow-ups"], ["DAILY_REPORT", "Daily reports"],
   ["FEEDBACK", "Feedback"], ["NO_SHOW", "No-shows"], ["CANCELLED", "Cancellations"], ["TRANSFER", "Transfers"], ["SMS", "Texts"],
 ];
-const linkFor = (l: string) => (l.startsWith("/appointments/") ? "/appointments" : l.startsWith("/reports") ? l : l.split("?")[0]);
+const linkFor = (l: string) =>
+  l.startsWith("/messages") ? null : l.startsWith("/appointments/") ? "/appointments" : l.startsWith("/reports") ? l : l.split("?")[0];
 
 export default function Notifications() {
   const f = useFilters();
@@ -48,14 +49,17 @@ export default function Notifications() {
         />
         {loading && !data ? <Loading /> : !data?.length ? <div className="empty">No notifications.</div> : (
           <table><tbody>
-            {data.map((n) => (
+            {data.map((n) => {
+              const href = n.link ? linkFor(n.link) : null;
+              return (
               <tr key={n.id} style={{ background: n.readAt ? undefined : "#f4faf9" }}>
                 <td style={{ width: 170 }} className="muted small">{fmtDateTime(n.createdAt)}</td>
                 <td><b>{n.title}</b><div className="muted">{n.body}</div></td>
                 <td className="small muted">{TYPES.find((t) => t[0] === n.type)?.[1] ?? ""}</td>
-                <td style={{ textAlign: "right" }}>{n.link && <Link href={linkFor(n.link)}>Open</Link>}</td>
+                <td style={{ textAlign: "right" }}>{href && <Link href={href}>Open</Link>}</td>
               </tr>
-            ))}
+              );
+            })}
           </tbody></table>
         )}
       </div>

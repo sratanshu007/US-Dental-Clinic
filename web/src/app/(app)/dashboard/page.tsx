@@ -531,11 +531,7 @@ export default function DashboardPage() {
                     <div className="small muted">{fmtPhone(a.patient?.phone)}</div>
                   </div>
                   <div className="row">
-                    {a.patient?.smsConsent && !a.patient?.smsOptOut ? (
-                      <Link className="btn small" href={`/messages?patientId=${a.patient.id}`}>
-                        Send reminder
-                      </Link>
-                    ) : (
+                    {(!a.patient?.smsConsent || a.patient?.smsOptOut) && (
                       <span className="small muted">Call, no texts</span>
                     )}
                     <button

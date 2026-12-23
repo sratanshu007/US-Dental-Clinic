@@ -72,7 +72,6 @@ export default function PatientPage({ params }: { params: Promise<{ id: string }
           </div>
         </div>
         <div className="row" style={{ gap: 8 }}>
-          <Link className="btn btn-secondary" href={`/messages?patientId=${id}`}>Send text</Link>
           <button type="button" className="primary" onClick={() => setShowBook(true)} disabled={!settings.data}>+ Book appointment</button>
         </div>
       </div>

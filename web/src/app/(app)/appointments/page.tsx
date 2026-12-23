@@ -630,9 +630,6 @@ function Appointments() {
                         >
                           Book slot
                         </button>
-                        {w.patient?.id && (
-                          <Link className="btn small" href={`/messages?patientId=${w.patient.id}`}>Text</Link>
-                        )}
                         <button type="button" className="small" onClick={() => removeWait(w.id)}>Remove</button>
                       </div>
                     </td>
@@ -848,14 +845,9 @@ function Appointments() {
                 {(drawerAppt.status === "SHOWED" || drawerAppt.status === "NO_SHOW") && (
                   <button type="button" onClick={() => setStatus(drawerAppt.id, "BOOKED")}>Undo check-in status</button>
                 )}
-                <div className="grid k2" style={{ gap: 8 }}>
-                  <Link className="btn btn-secondary" style={{ justifyContent: "center" }} href={`/messages?patientId=${drawerAppt.patient.id}`}>
-                    Message patient
-                  </Link>
-                  <Link className="btn primary" style={{ justifyContent: "center" }} href={`/patients/${drawerAppt.patient.id}`}>
-                    Full patient profile →
-                  </Link>
-                </div>
+                <Link className="btn primary" style={{ justifyContent: "center", width: "100%" }} href={`/patients/${drawerAppt.patient.id}`}>
+                  Full patient profile →
+                </Link>
               </div>
             </div>
           </aside>

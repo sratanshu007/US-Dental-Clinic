@@ -106,9 +106,6 @@ export default function CallPage({ params }: { params: Promise<{ id: string }> }
           </div>
         </div>
         <div className="row" style={{ gap: 8 }}>
-          {c.patient?.id && (
-            <Link className="btn btn-secondary" href={`/messages?patientId=${c.patient.id}`}>Text caller</Link>
-          )}
           <button type="button" onClick={() => setShowWait(true)}>+ Add to waitlist</button>
           <button type="button" className="primary" onClick={() => setShowBook(true)} disabled={!settings.data}>+ Book appointment</button>
         </div>
